@@ -1,0 +1,49 @@
+{
+  "status": "passed",
+  "request_ids": [
+    342,
+    64,
+    1097,
+    747,
+    648,
+    240,
+    917,
+    479
+  ],
+  "batches": {
+    "2": {
+      "complete_batch_pairs": 4,
+      "paired_requests": 8,
+      "same_inputs": true,
+      "text_exact": true,
+      "pcm_exact": true,
+      "no_limit_hits": true,
+      "token2wav_calls_per_batch": 2,
+      "token2wav_samples_per_call": 1
+    },
+    "4": {
+      "complete_batch_pairs": 2,
+      "paired_requests": 8,
+      "same_inputs": true,
+      "text_exact": true,
+      "pcm_exact": true,
+      "no_limit_hits": true,
+      "token2wav_calls_per_batch": 4,
+      "token2wav_samples_per_call": 1
+    },
+    "8": {
+      "complete_batch_pairs": 1,
+      "paired_requests": 8,
+      "same_inputs": true,
+      "text_exact": true,
+      "pcm_exact": true,
+      "no_limit_hits": true,
+      "token2wav_calls_per_batch": 8,
+      "token2wav_samples_per_call": 1
+    }
+  },
+  "total_paired_requests": 24,
+  "unique_formal_inputs": 8,
+  "dataset_revision": "a6f11d05f06e314644722a64eeac0e4e023bbe92",
+  "model_revision": "ae9e1690543ffd5c0221dc27f79834d0294cba00"
+}
