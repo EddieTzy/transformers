@@ -1,0 +1,4474 @@
+{
+  "report": "# Static generate batch comparison\n\nRTX PRO 6000 Blackwell; PyTorch 2.14.0+cu130; Transformers 5.28.0.dev0. Each size has 24 request executions per mode, cycling twelve unique natural speech inputs twice. Warmup excluded. C1/C4 execution measurements extracted from the stopped closed-loop harness; batch 8 is a separate fixed-batch run. Compare A/B within each size; generated audio differs across batch sizes. Native generate decodes Token2Wav separately for each sample. Not an online throughput benchmark.\n\n| Actual generate batch | Batches/mode | Total execution seconds baseline → candidate | Reduction | Audio seconds/wall second baseline → candidate | Token2Wav seconds baseline → candidate | Peak allocated GiB baseline → candidate |\n|---|---|---|---|---|---|---|\n| 1 | 24 | 1203.53 → 946.82 | 21.3% | 0.770 → 0.978 | 355.71 → 133.24 | 31.92 → 22.63 |\n| 4 | 6 | 693.38 → 489.35 | 29.4% | 1.253 → 1.775 | 305.70 → 118.32 | 32.80 → 22.92 |\n| 8 | 3 | 536.04 → 350.65 | 34.6% | 1.738 → 2.657 | 330.23 → 132.84 | 34.07 → 23.73 |\n\nAll 24 paired request executions per batch size have identical text and PCM hashes (72 paired executions across sizes, twelve unique inputs). Batch 8: three paired batches, alternating mode order; each group timed once per mode. No confidence claim from repeated independent runs. GPU released: container exited 0, memory used 0 MiB.\n\nOriginal PR experiment reported end-to-end time −21.4% and Token2Wav −60.3%, on an older software stack and twelve once-per-mode requests. These new results are supplementary measurements, not replacement measurements of the original run. No PR updated.\n",
+  "batch8_script": "import os, json, time, hashlib, traceback, types, random\nfrom pathlib import Path\nfrom functools import wraps\nfrom math import gcd\nimport numpy as np\nimport soundfile as sf\nfrom scipy.signal import resample_poly\nimport torch, transformers\nfrom transformers import Qwen2_5OmniForConditionalGeneration as Model, Qwen2_5OmniProcessor as Processor\nROOT=Path('/study')\nOUT=Path('/fixed8/measurements.jsonl')\ndef emit(row):\n row['unix']=time.time()\n with OUT.open('a') as f:\n  f.write(json.dumps(row)+'\\n');f.flush();os.fsync(f.fileno())\n print(json.dumps(row),flush=True)\nprocessor=Processor.from_pretrained(ROOT/'model')\nprocessor.tokenizer.padding_side='left'\nmodel=Model.from_pretrained(ROOT/'model',dtype=torch.bfloat16,device_map='cuda:0',attn_implementation='sdpa').eval()\ndit=model.token2wav.code2wav_dit_model\ncompact=dit._create_block_diff\n# The sole A/B variable: reproduce the upstream expanded block-distance view.\ndef expanded(hidden_states):\n d=compact(hidden_states)\n return d.expand(hidden_states.shape[0],dit.num_attention_heads,hidden_states.shape[1],hidden_states.shape[1])\nstage={};wav_shapes=[];dit_shapes=set()\ndef instrument(module,name,label):\n method=getattr(module,name)\n @wraps(method)\n def call(*args,**kwargs):\n  if label=='token2wav':\n   codes=args[0] if args else kwargs.get('code')\n   if torch.is_tensor(codes):wav_shapes.append(list(codes.shape))\n  torch.cuda.synchronize();start=time.perf_counter()\n  value=method(*args,**kwargs)\n  torch.cuda.synchronize()\n  stage.setdefault(label,[]).append(time.perf_counter()-start)\n  return value\n setattr(module,name,call)\nfor module,name,label in [(model.thinker,'generate','thinker'),(model.talker,'generate','talker'),(model.token2wav,'forward','token2wav')]:\n instrument(module,name,label)\norig_dit=dit.forward\n@wraps(orig_dit)\ndef observed_dit(*args,**kwargs):\n h=kwargs.get('hidden_states',args[0] if args else None)\n if torch.is_tensor(h):dit_shapes.add(tuple(h.shape))\n return orig_dit(*args,**kwargs)\ndit.forward=observed_dit\nrows=json.loads((ROOT/'manifest.json').read_text())\naudios={}\nfor r in rows:\n a,sr=sf.read(ROOT/r['path'],dtype='float32')\n if a.ndim==2:a=a.mean(axis=1)\n g=gcd(sr,16000);audios[r['id']]=resample_poly(a,16000//g,sr//g)\nconversation=[{'role':'system','content':[{'type':'text','text':'You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.'}]},{'role':'user','content':[{'type':'audio'}]}]\nprompt=processor.apply_chat_template(conversation,add_generation_prompt=True,tokenize=False)\nemit({'event':'environment','torch':torch.__version__,'transformers':transformers.__version__,'transformers_path':transformers.__file__,'cuda':torch.version.cuda,'gpu':torch.cuda.get_device_name(),'request_ids':[r['id'] for r in rows[1:9]],'scope':'full generate; no cross-layer reuse; current generate decodes Token2Wav per sample','seed':83})\ndef trial(selected,batch,group,enabled,warmup=False):\n stage.clear();wav_shapes.clear();dit_shapes.clear()\n dit._create_block_diff=compact if enabled else expanded\n torch.manual_seed(83);np.random.seed(83);random.seed(83)\n torch.cuda.synchronize();torch.cuda.reset_peak_memory_stats();start=time.perf_counter()\n inputs=processor(text=[prompt]*len(selected),audio=[audios[r['id']] for r in selected],return_tensors='pt',padding=True).to('cuda')\n assert inputs.input_ids.shape[0] == batch == len(selected), 'Actual input batch mismatch'\n prepared=time.perf_counter()\n with torch.inference_mode():\n  ids,wavs=model.generate(**inputs,speaker='Chelsie',thinker_do_sample=False,thinker_max_new_tokens=1024,talker_max_new_tokens=4096)\n if torch.is_tensor(wavs):wavs=[wavs]\n arrays=[w.detach().float().cpu().numpy() for w in wavs]\n torch.cuda.synchronize();elapsed=time.perf_counter()-start\n tokens=ids[:,inputs.input_ids.shape[1]:].cpu().tolist()\n record={'event':'measurement','batch':batch,'actual_input_batch':int(inputs.input_ids.shape[0]),'group':group,'compact':enabled,'warmup':warmup,'ids':[r['id'] for r in selected],'total_s':elapsed,'preprocess_s':prepared-start,'stage_s':{k:sum(v) for k,v in stage.items()},'stage_calls':{k:len(v) for k,v in stage.items()},'token2wav_input_shapes':list(wav_shapes),'dit_hidden_shapes':[list(x) for x in sorted(dit_shapes)],'peak_allocated_gib':torch.cuda.max_memory_allocated()/2**30,'peak_reserved_gib':torch.cuda.max_memory_reserved()/2**30,'audio_s':[a.size/24000 for a in arrays],'pcm_sha':[hashlib.sha256(a.tobytes()).hexdigest() for a in arrays],'text_sha':[hashlib.sha256(json.dumps(t).encode()).hexdigest() for t in tokens],'text_output_width':ids.shape[1]-inputs.input_ids.shape[1]}\n emit(record)\n del inputs,ids,wavs,arrays\n return record\n\ntry:\n for enabled in (False,True):trial(rows[:1],1,-1,enabled,True)\n formal=rows[1:13]\n selected=[formal[i%12] for i in range(24)]\n emit({'event':'plan','batch':8,'groups':3,'request_ids':[r['id'] for r in selected],'scope':'fixed static generate batch 8; native per-sample Token2Wav; no queue'})\n for group,start in enumerate(range(0,24,8)):\n  pair=[]\n  for enabled in ((False,True) if group%2==0 else (True,False)):\n   pair.append(trial(selected[start:start+8],8,group,enabled))\n  ok=pair[0]['text_sha']==pair[1]['text_sha'] and pair[0]['pcm_sha']==pair[1]['pcm_sha']\n  emit({'event':'parity','group':group,'text_exact':pair[0]['text_sha']==pair[1]['text_sha'],'pcm_exact':pair[0]['pcm_sha']==pair[1]['pcm_sha']})\n  if not ok:raise RuntimeError('Paired output mismatch')\n emit({'event':'completed'})\nexcept Exception as e:\n emit({'event':'failed','error':repr(e),'traceback':traceback.format_exc()})\n raise\n",
+  "batch1_4_script": "import os, json, time, hashlib, traceback, types, random\nfrom pathlib import Path\nfrom functools import wraps\nfrom math import gcd\nimport numpy as np\nimport soundfile as sf\nfrom scipy.signal import resample_poly\nimport torch, transformers\nfrom transformers import Qwen2_5OmniForConditionalGeneration as Model, Qwen2_5OmniProcessor as Processor\nROOT=Path('/study')\nOUT=Path('/pressure/measurements.jsonl')\ndef emit(row):\n row['unix']=time.time()\n with OUT.open('a') as f:\n  f.write(json.dumps(row)+'\\n');f.flush();os.fsync(f.fileno())\n print(json.dumps(row),flush=True)\nprocessor=Processor.from_pretrained(ROOT/'model')\nprocessor.tokenizer.padding_side='left'\nmodel=Model.from_pretrained(ROOT/'model',dtype=torch.bfloat16,device_map='cuda:0',attn_implementation='sdpa').eval()\ndit=model.token2wav.code2wav_dit_model\ncompact=dit._create_block_diff\n# The sole A/B variable: reproduce the upstream expanded block-distance view.\ndef expanded(hidden_states):\n d=compact(hidden_states)\n return d.expand(hidden_states.shape[0],dit.num_attention_heads,hidden_states.shape[1],hidden_states.shape[1])\nstage={};wav_shapes=[];dit_shapes=set()\ndef instrument(module,name,label):\n method=getattr(module,name)\n @wraps(method)\n def call(*args,**kwargs):\n  if label=='token2wav':\n   codes=args[0] if args else kwargs.get('code')\n   if torch.is_tensor(codes):wav_shapes.append(list(codes.shape))\n  torch.cuda.synchronize();start=time.perf_counter()\n  value=method(*args,**kwargs)\n  torch.cuda.synchronize()\n  stage.setdefault(label,[]).append(time.perf_counter()-start)\n  return value\n setattr(module,name,call)\nfor module,name,label in [(model.thinker,'generate','thinker'),(model.talker,'generate','talker'),(model.token2wav,'forward','token2wav')]:\n instrument(module,name,label)\norig_dit=dit.forward\n@wraps(orig_dit)\ndef observed_dit(*args,**kwargs):\n h=kwargs.get('hidden_states',args[0] if args else None)\n if torch.is_tensor(h):dit_shapes.add(tuple(h.shape))\n return orig_dit(*args,**kwargs)\ndit.forward=observed_dit\nrows=json.loads((ROOT/'manifest.json').read_text())\naudios={}\nfor r in rows:\n a,sr=sf.read(ROOT/r['path'],dtype='float32')\n if a.ndim==2:a=a.mean(axis=1)\n g=gcd(sr,16000);audios[r['id']]=resample_poly(a,16000//g,sr//g)\nconversation=[{'role':'system','content':[{'type':'text','text':'You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.'}]},{'role':'user','content':[{'type':'audio'}]}]\nprompt=processor.apply_chat_template(conversation,add_generation_prompt=True,tokenize=False)\nemit({'event':'environment','torch':torch.__version__,'transformers':transformers.__version__,'transformers_path':transformers.__file__,'cuda':torch.version.cuda,'gpu':torch.cuda.get_device_name(),'request_ids':[r['id'] for r in rows[1:9]],'scope':'full generate; no cross-layer reuse; current generate decodes Token2Wav per sample','seed':83})\ndef trial(selected,batch,group,enabled,warmup=False):\n stage.clear();wav_shapes.clear();dit_shapes.clear()\n dit._create_block_diff=compact if enabled else expanded\n torch.manual_seed(83);np.random.seed(83);random.seed(83)\n torch.cuda.synchronize();torch.cuda.reset_peak_memory_stats();start=time.perf_counter()\n inputs=processor(text=[prompt]*len(selected),audio=[audios[r['id']] for r in selected],return_tensors='pt',padding=True).to('cuda')\n prepared=time.perf_counter()\n with torch.inference_mode():\n  ids,wavs=model.generate(**inputs,speaker='Chelsie',thinker_do_sample=False,thinker_max_new_tokens=1024,talker_max_new_tokens=4096)\n if torch.is_tensor(wavs):wavs=[wavs]\n arrays=[w.detach().float().cpu().numpy() for w in wavs]\n torch.cuda.synchronize();elapsed=time.perf_counter()-start\n tokens=ids[:,inputs.input_ids.shape[1]:].cpu().tolist()\n record={'event':'measurement','batch':batch,'group':group,'compact':enabled,'warmup':warmup,'ids':[r['id'] for r in selected],'total_s':elapsed,'preprocess_s':prepared-start,'stage_s':{k:sum(v) for k,v in stage.items()},'stage_calls':{k:len(v) for k,v in stage.items()},'token2wav_input_shapes':list(wav_shapes),'dit_hidden_shapes':[list(x) for x in sorted(dit_shapes)],'peak_allocated_gib':torch.cuda.max_memory_allocated()/2**30,'peak_reserved_gib':torch.cuda.max_memory_reserved()/2**30,'audio_s':[a.size/24000 for a in arrays],'pcm_sha':[hashlib.sha256(a.tobytes()).hexdigest() for a in arrays],'text_sha':[hashlib.sha256(json.dumps(t).encode()).hexdigest() for t in tokens],'text_output_width':ids.shape[1]-inputs.input_ids.shape[1]}\n emit(record)\n del inputs,ids,wavs,arrays\n return record\n\nimport threading, queue\n# One model worker; FIFO queue; static batches up to four, no batching wait.\n# Closed-loop clients submit replacement only on completion. Open-loop arrivals\n# run in a separate thread and never wait for model completion.\nN=24\nformal=rows[1:13]\nplan=[('closed',1),('closed',4),('closed',8),('open',30),('open',15),('open',8)]\nemit({'event':'plan','requests_per_mode_per_scenario':N,'plan':plan,'max_batch':4,\n      'scope':'in-process FIFO harness, one model worker, no HTTP, no continuous batching; full PCM completion',\n      'request_sequence':[formal[i%len(formal)]['id'] for i in range(N)]})\ndef scenario(kind,value,enabled):\n q=queue.Queue();t0=time.perf_counter();submitted=0;completed=0\n def submit(i,scheduled):\n  actual=time.perf_counter()-t0\n  q.put((i,scheduled,actual,formal[i%len(formal)]))\n def producer():\n  for i in range(N):\n   scheduled=i*value\n   remaining=t0+scheduled-time.perf_counter()\n   if remaining>0:time.sleep(remaining)\n   submit(i,scheduled)\n if kind=='open':\n  producer_thread=threading.Thread(target=producer,daemon=True);producer_thread.start()\n else:\n  for i in range(min(value,N)):submit(i,0.)\n  submitted=min(value,N)\n emit({'event':'scenario_start','kind':kind,'load':value,'compact':enabled,'requests':N})\n audio_total=0.;latencies=[];waits=[];peaks=[]\n group=0\n while completed<N:\n  items=[q.get()]\n  while len(items)<4:\n   try:items.append(q.get_nowait())\n   except queue.Empty:break\n  dispatch=time.perf_counter()-t0\n  rec=trial([x[3] for x in items],len(items),group,enabled)\n  finish=time.perf_counter()-t0\n  audio_total+=sum(rec['audio_s']);peaks.append(rec['peak_allocated_gib'])\n  for k,(i,scheduled,actual,row) in enumerate(items):\n   latency=finish-scheduled;wait=dispatch-actual\n   latencies.append(latency);waits.append(wait)\n   emit({'event':'request','kind':kind,'load':value,'compact':enabled,'ordinal':i,\n    'id':row['id'],'scheduled_s':scheduled,'submitted_s':actual,'dispatch_s':dispatch,\n    'finished_s':finish,'arrival_lag_s':actual-scheduled,'queue_s':wait,\n    'latency_s':latency,'service_s':rec['total_s'],'batch_ids':rec['ids'],\n    'audio_s':rec['audio_s'][k],'pcm_sha':rec['pcm_sha'][k],\n    'text_sha':rec['text_sha'][k],'output_width':rec['text_output_width']})\n  completed+=len(items)\n  if kind=='closed':\n   for _ in items:\n    if submitted<N:\n     submit(submitted,time.perf_counter()-t0);submitted+=1\n  group+=1\n if kind=='open':producer_thread.join()\n elapsed=time.perf_counter()-t0\n emit({'event':'scenario_completed','kind':kind,'load':value,'compact':enabled,\n  'requests':completed,'wall_s':elapsed,'audio_s':audio_total,\n  'audio_seconds_per_wall_second':audio_total/elapsed,'requests_per_s':completed/elapsed,\n  'latency_percentiles_s':dict(zip(['p50','p95','p99'],np.percentile(latencies,[50,95,99]).tolist())),\n  'queue_percentiles_s':dict(zip(['p50','p95','p99'],np.percentile(waits,[50,95,99]).tolist())),\n  'peak_allocated_gib':max(peaks),'note':'24-request finite-load run; tail percentiles descriptive; open-loop throughput includes drain'})\ntry:\n for enabled in (False,True):trial(rows[:1],1,-1,enabled,True)\n emit({'event':'warmup_completed'})\n for index,(kind,value) in enumerate(plan):\n  for enabled in ((False,True) if index%2==0 else (True,False)):\n   scenario(kind,value,enabled)\n emit({'event':'completed'})\nexcept Exception as e:\n emit({'event':'failed','error':repr(e),'traceback':traceback.format_exc()})\n raise\n",
+  "batch8_records": [
+    {
+      "event": "environment",
+      "torch": "2.14.0+cu130",
+      "transformers": "5.28.0.dev0",
+      "transformers_path": "/study/src/transformers/__init__.py",
+      "cuda": "13.0",
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "request_ids": [
+        342,
+        64,
+        1097,
+        747,
+        648,
+        240,
+        917,
+        479
+      ],
+      "scope": "full generate; no cross-layer reuse; current generate decodes Token2Wav per sample",
+      "seed": 83,
+      "unix": 1796957255.6901677
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "actual_input_batch": 1,
+      "group": -1,
+      "compact": false,
+      "warmup": true,
+      "ids": [
+        1046
+      ],
+      "total_s": 47.845388525999624,
+      "preprocess_s": 0.05291349799972522,
+      "stage_s": {
+        "thinker": 3.858056357999885,
+        "talker": 28.691573377999703,
+        "token2wav": 15.200139503000173
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2003
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          4006,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 25.578539848327637,
+      "peak_reserved_gib": 26.603515625,
+      "audio_s": [
+        40.06
+      ],
+      "pcm_sha": [
+        "9f0d1072f989c767f5a07d86762a76addc8a4f8108d96f684274af057cceaeec"
+      ],
+      "text_sha": [
+        "8e0abeda54a936b46683bada3566dc266ab0e3ba80fba3530b5de8052cb5fb6e"
+      ],
+      "text_output_width": 158,
+      "unix": 1796957303.5483878
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "actual_input_batch": 1,
+      "group": -1,
+      "compact": true,
+      "warmup": true,
+      "ids": [
+        1046
+      ],
+      "total_s": 39.66469611699995,
+      "preprocess_s": 0.045482411999728356,
+      "stage_s": {
+        "thinker": 2.6783596960003706,
+        "talker": 31.46407901299972,
+        "token2wav": 5.469421400999636
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2003
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          4006,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.91317129135132,
+      "peak_reserved_gib": 26.60546875,
+      "audio_s": [
+        40.06
+      ],
+      "pcm_sha": [
+        "9f0d1072f989c767f5a07d86762a76addc8a4f8108d96f684274af057cceaeec"
+      ],
+      "text_sha": [
+        "8e0abeda54a936b46683bada3566dc266ab0e3ba80fba3530b5de8052cb5fb6e"
+      ],
+      "text_output_width": 158,
+      "unix": 1796957343.2259264
+    },
+    {
+      "event": "plan",
+      "batch": 8,
+      "groups": 3,
+      "request_ids": [
+        342,
+        64,
+        1097,
+        747,
+        648,
+        240,
+        917,
+        479,
+        1061,
+        1080,
+        541,
+        896,
+        342,
+        64,
+        1097,
+        747,
+        648,
+        240,
+        917,
+        479,
+        1061,
+        1080,
+        541,
+        896
+      ],
+      "scope": "fixed static generate batch 8; native per-sample Token2Wav; no queue",
+      "unix": 1796957343.2335327
+    },
+    {
+      "event": "measurement",
+      "batch": 8,
+      "actual_input_batch": 8,
+      "group": 0,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        342,
+        64,
+        1097,
+        747,
+        648,
+        240,
+        917,
+        479
+      ],
+      "total_s": 188.78657207000015,
+      "preprocess_s": 0.41856898900005035,
+      "stage_s": {
+        "thinker": 5.242205148999346,
+        "talker": 60.160093468000014,
+        "token2wav": 122.95595470700027
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 8
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1908
+        ],
+        [
+          1,
+          1087
+        ],
+        [
+          1,
+          2397
+        ],
+        [
+          1,
+          2836
+        ],
+        [
+          1,
+          1546
+        ],
+        [
+          1,
+          1869
+        ],
+        [
+          1,
+          1474
+        ],
+        [
+          1,
+          3239
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2174,
+          80
+        ],
+        [
+          1,
+          2948,
+          80
+        ],
+        [
+          1,
+          3092,
+          80
+        ],
+        [
+          1,
+          3738,
+          80
+        ],
+        [
+          1,
+          3816,
+          80
+        ],
+        [
+          1,
+          4794,
+          80
+        ],
+        [
+          1,
+          5672,
+          80
+        ],
+        [
+          1,
+          6478,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 34.071409702301025,
+      "peak_reserved_gib": 46.14453125,
+      "audio_s": [
+        38.16,
+        21.74,
+        47.94,
+        56.72,
+        30.92,
+        37.38,
+        29.48,
+        64.78
+      ],
+      "pcm_sha": [
+        "5ffacf0b98e50502d5ddc7a79f081f53b1898c79b15e6ccbac5cd9f511293538",
+        "77ab383f917dbd6838a3d10561c21a644488b9409df0eb888ea77a474bf188e9",
+        "667e36323cb99533e76adf4ae5ef32dbefebe2980547306996e4cb0633b4f4cd",
+        "cf383c686665000042eface06364c551daf1e51ac6b18a7689863883a694fea4",
+        "9d3f14342f4666c8a23a90a827ec6f88713c59c5fab6d559d38fd8e11587003b",
+        "ddb76e04842a8a0e262a45dad169d69ded15afb9525121d2e041104acf4896f6",
+        "fd66c7cc998cbd25dfaeb002447dc8b3ee642c738df4b2ddaa610c1eba9c8e52",
+        "9b71908ec00cec0bb801645e22113a503a0f4ba4d67be9ae55188f15e8b8e9e8"
+      ],
+      "text_sha": [
+        "14a82cf9de35c5b75c569f422efdb775723baeadae8a398f02eb65dcc27b46ef",
+        "f786bb6f1ffb7f9578c8fdade015060e31be4ce587db208fae8726db5137aca9",
+        "3cb5e7b4476af7f8cdd97921b6448a567aaac3cebc9187456f32a72816501cf7",
+        "9e2f5599db83609dcba1015b52d89a94cc26d0fcabd49527cc2f0d1e2bee8e83",
+        "52e7f079648c6438b1d0f66c8d6aaba72e229cf1b46452430b79f85aba653d13",
+        "f8af108fd0c978f3ab2ce55a0899e3df7575f69e2e4c27f39f35d4160b7a92ce",
+        "317056c0a8a32be8ffaa7ec194efe7c9f1bdd4ddf482d5ff67fe3e0be165de1b",
+        "4012b7b3b6c92f0c24a855a7ff891d78235aad5cfb93265c35226dd435487c7f"
+      ],
+      "text_output_width": 211,
+      "unix": 1796957532.0527968
+    },
+    {
+      "event": "measurement",
+      "batch": 8,
+      "actual_input_batch": 8,
+      "group": 0,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        342,
+        64,
+        1097,
+        747,
+        648,
+        240,
+        917,
+        479
+      ],
+      "total_s": 123.06383177299995,
+      "preprocess_s": 0.5058154049993391,
+      "stage_s": {
+        "thinker": 5.584221321999394,
+        "talker": 69.61173836599937,
+        "token2wav": 47.35189755900228
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 8
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1908
+        ],
+        [
+          1,
+          1087
+        ],
+        [
+          1,
+          2397
+        ],
+        [
+          1,
+          2836
+        ],
+        [
+          1,
+          1546
+        ],
+        [
+          1,
+          1869
+        ],
+        [
+          1,
+          1474
+        ],
+        [
+          1,
+          3239
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2174,
+          80
+        ],
+        [
+          1,
+          2948,
+          80
+        ],
+        [
+          1,
+          3092,
+          80
+        ],
+        [
+          1,
+          3738,
+          80
+        ],
+        [
+          1,
+          3816,
+          80
+        ],
+        [
+          1,
+          4794,
+          80
+        ],
+        [
+          1,
+          5672,
+          80
+        ],
+        [
+          1,
+          6478,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 23.73171329498291,
+      "peak_reserved_gib": 46.14453125,
+      "audio_s": [
+        38.16,
+        21.74,
+        47.94,
+        56.72,
+        30.92,
+        37.38,
+        29.48,
+        64.78
+      ],
+      "pcm_sha": [
+        "5ffacf0b98e50502d5ddc7a79f081f53b1898c79b15e6ccbac5cd9f511293538",
+        "77ab383f917dbd6838a3d10561c21a644488b9409df0eb888ea77a474bf188e9",
+        "667e36323cb99533e76adf4ae5ef32dbefebe2980547306996e4cb0633b4f4cd",
+        "cf383c686665000042eface06364c551daf1e51ac6b18a7689863883a694fea4",
+        "9d3f14342f4666c8a23a90a827ec6f88713c59c5fab6d559d38fd8e11587003b",
+        "ddb76e04842a8a0e262a45dad169d69ded15afb9525121d2e041104acf4896f6",
+        "fd66c7cc998cbd25dfaeb002447dc8b3ee642c738df4b2ddaa610c1eba9c8e52",
+        "9b71908ec00cec0bb801645e22113a503a0f4ba4d67be9ae55188f15e8b8e9e8"
+      ],
+      "text_sha": [
+        "14a82cf9de35c5b75c569f422efdb775723baeadae8a398f02eb65dcc27b46ef",
+        "f786bb6f1ffb7f9578c8fdade015060e31be4ce587db208fae8726db5137aca9",
+        "3cb5e7b4476af7f8cdd97921b6448a567aaac3cebc9187456f32a72816501cf7",
+        "9e2f5599db83609dcba1015b52d89a94cc26d0fcabd49527cc2f0d1e2bee8e83",
+        "52e7f079648c6438b1d0f66c8d6aaba72e229cf1b46452430b79f85aba653d13",
+        "f8af108fd0c978f3ab2ce55a0899e3df7575f69e2e4c27f39f35d4160b7a92ce",
+        "317056c0a8a32be8ffaa7ec194efe7c9f1bdd4ddf482d5ff67fe3e0be165de1b",
+        "4012b7b3b6c92f0c24a855a7ff891d78235aad5cfb93265c35226dd435487c7f"
+      ],
+      "text_output_width": 211,
+      "unix": 1796957655.1525543
+    },
+    {
+      "event": "parity",
+      "group": 0,
+      "text_exact": true,
+      "pcm_exact": true,
+      "unix": 1796957655.1573203
+    },
+    {
+      "event": "measurement",
+      "batch": 8,
+      "actual_input_batch": 8,
+      "group": 1,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        1061,
+        1080,
+        541,
+        896,
+        342,
+        64,
+        1097,
+        747
+      ],
+      "total_s": 101.05764386600003,
+      "preprocess_s": 0.48942799900032696,
+      "stage_s": {
+        "thinker": 5.182765818999542,
+        "talker": 56.22601544400004,
+        "token2wav": 39.15002829799778
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 8
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1513
+        ],
+        [
+          1,
+          1195
+        ],
+        [
+          1,
+          2975
+        ],
+        [
+          1,
+          1314
+        ],
+        [
+          1,
+          2150
+        ],
+        [
+          1,
+          934
+        ],
+        [
+          1,
+          2484
+        ],
+        [
+          1,
+          1836
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          1868,
+          80
+        ],
+        [
+          1,
+          2390,
+          80
+        ],
+        [
+          1,
+          2628,
+          80
+        ],
+        [
+          1,
+          3026,
+          80
+        ],
+        [
+          1,
+          3672,
+          80
+        ],
+        [
+          1,
+          4300,
+          80
+        ],
+        [
+          1,
+          4968,
+          80
+        ],
+        [
+          1,
+          5950,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 23.56846570968628,
+      "peak_reserved_gib": 46.14453125,
+      "audio_s": [
+        30.26,
+        23.9,
+        59.5,
+        26.28,
+        43,
+        18.68,
+        49.68,
+        36.72
+      ],
+      "pcm_sha": [
+        "f4605f215f51a175953b5adc77290c53eaf70c163b75ef70e6934be7545a3657",
+        "7143a7fd7cfc4dfa29cbd8bbb91558c62100c4d0c49706fab05a773e1cf18eb8",
+        "d8468f8ad919758ecee56f42e70baee0ddbdf3653fb2aa7d6dae8e55f3855db9",
+        "d019730af222f54095ff46008ac32f02b9e6ddb9c852deff0fd586df96cd1cf6",
+        "c5169b43e4a6f622e158b0ca9eed303600209135d4ff3c258dc9c34ca9a17529",
+        "ffdc80e879b521b89a93ac16cc3769e32e4917e345b845e903791e616bddb6ab",
+        "78320a1ca792af4f9ffecd61e66d68aa38b62965d1a5dfd0abd8846db79d1b07",
+        "81f598bec1ed224800df11bf30663fb9fbe7ce735482ccbec8c20d94a3a7b9c6"
+      ],
+      "text_sha": [
+        "668554094b7f0e33add416e58a0683c8bd23bcb9aa3f96003ff887148599826c",
+        "ccd70c13942dfb315511406be0f17ed8a42229107e085d2f334ffbe00262b324",
+        "b8ce2d675a5d15f97da688bb6f8991bf7baa177c15cf44b99f05f4561ca81228",
+        "d2b9622a0b4fea301f26367af25911600cdb4700e67875d446719ea056e2bf66",
+        "b247694994d905cdea3bd15831e19d58b3d2a772a46ed825a18065b4d807d2f0",
+        "11d53ca157423594a68b20afbab68e747ffa7d70aa32d3bd1384fe5eb9a9fa7a",
+        "6eb96cf31430921b11916bca0b5b6bc2a3a0cd982daeab1ce0e78c018f18e697",
+        "526cd8930c3ee110bea2d0c134afa4debcc9baca750b0056ca0514724329bc1d"
+      ],
+      "text_output_width": 192,
+      "unix": 1796957756.2405727
+    },
+    {
+      "event": "measurement",
+      "batch": 8,
+      "actual_input_batch": 8,
+      "group": 1,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        1061,
+        1080,
+        541,
+        896,
+        342,
+        64,
+        1097,
+        747
+      ],
+      "total_s": 160.04994875800003,
+      "preprocess_s": 0.4104781500000172,
+      "stage_s": {
+        "thinker": 4.665592913999717,
+        "talker": 55.93280384299942,
+        "token2wav": 99.03122028400048
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 8
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1513
+        ],
+        [
+          1,
+          1195
+        ],
+        [
+          1,
+          2975
+        ],
+        [
+          1,
+          1314
+        ],
+        [
+          1,
+          2150
+        ],
+        [
+          1,
+          934
+        ],
+        [
+          1,
+          2484
+        ],
+        [
+          1,
+          1836
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          1868,
+          80
+        ],
+        [
+          1,
+          2390,
+          80
+        ],
+        [
+          1,
+          2628,
+          80
+        ],
+        [
+          1,
+          3026,
+          80
+        ],
+        [
+          1,
+          3672,
+          80
+        ],
+        [
+          1,
+          4300,
+          80
+        ],
+        [
+          1,
+          4968,
+          80
+        ],
+        [
+          1,
+          5950,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 32.20021677017212,
+      "peak_reserved_gib": 46.14453125,
+      "audio_s": [
+        30.26,
+        23.9,
+        59.5,
+        26.28,
+        43,
+        18.68,
+        49.68,
+        36.72
+      ],
+      "pcm_sha": [
+        "f4605f215f51a175953b5adc77290c53eaf70c163b75ef70e6934be7545a3657",
+        "7143a7fd7cfc4dfa29cbd8bbb91558c62100c4d0c49706fab05a773e1cf18eb8",
+        "d8468f8ad919758ecee56f42e70baee0ddbdf3653fb2aa7d6dae8e55f3855db9",
+        "d019730af222f54095ff46008ac32f02b9e6ddb9c852deff0fd586df96cd1cf6",
+        "c5169b43e4a6f622e158b0ca9eed303600209135d4ff3c258dc9c34ca9a17529",
+        "ffdc80e879b521b89a93ac16cc3769e32e4917e345b845e903791e616bddb6ab",
+        "78320a1ca792af4f9ffecd61e66d68aa38b62965d1a5dfd0abd8846db79d1b07",
+        "81f598bec1ed224800df11bf30663fb9fbe7ce735482ccbec8c20d94a3a7b9c6"
+      ],
+      "text_sha": [
+        "668554094b7f0e33add416e58a0683c8bd23bcb9aa3f96003ff887148599826c",
+        "ccd70c13942dfb315511406be0f17ed8a42229107e085d2f334ffbe00262b324",
+        "b8ce2d675a5d15f97da688bb6f8991bf7baa177c15cf44b99f05f4561ca81228",
+        "d2b9622a0b4fea301f26367af25911600cdb4700e67875d446719ea056e2bf66",
+        "b247694994d905cdea3bd15831e19d58b3d2a772a46ed825a18065b4d807d2f0",
+        "11d53ca157423594a68b20afbab68e747ffa7d70aa32d3bd1384fe5eb9a9fa7a",
+        "6eb96cf31430921b11916bca0b5b6bc2a3a0cd982daeab1ce0e78c018f18e697",
+        "526cd8930c3ee110bea2d0c134afa4debcc9baca750b0056ca0514724329bc1d"
+      ],
+      "text_output_width": 192,
+      "unix": 1796957916.3193288
+    },
+    {
+      "event": "parity",
+      "group": 1,
+      "text_exact": true,
+      "pcm_exact": true,
+      "unix": 1796957916.326389
+    },
+    {
+      "event": "measurement",
+      "batch": 8,
+      "actual_input_batch": 8,
+      "group": 2,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        648,
+        240,
+        917,
+        479,
+        1061,
+        1080,
+        541,
+        896
+      ],
+      "total_s": 187.20522636399983,
+      "preprocess_s": 0.4506867110003441,
+      "stage_s": {
+        "thinker": 5.593451264000578,
+        "talker": 72.9097013720002,
+        "token2wav": 108.24136323600305
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 8
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1531
+        ],
+        [
+          1,
+          2017
+        ],
+        [
+          1,
+          1604
+        ],
+        [
+          1,
+          3112
+        ],
+        [
+          1,
+          1542
+        ],
+        [
+          1,
+          1175
+        ],
+        [
+          1,
+          3292
+        ],
+        [
+          1,
+          1548
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2350,
+          80
+        ],
+        [
+          1,
+          3062,
+          80
+        ],
+        [
+          1,
+          3084,
+          80
+        ],
+        [
+          1,
+          3096,
+          80
+        ],
+        [
+          1,
+          3208,
+          80
+        ],
+        [
+          1,
+          4034,
+          80
+        ],
+        [
+          1,
+          6224,
+          80
+        ],
+        [
+          1,
+          6584,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 29.137027263641357,
+      "peak_reserved_gib": 51.318359375,
+      "audio_s": [
+        30.62,
+        40.34,
+        32.08,
+        62.24,
+        30.84,
+        23.5,
+        65.84,
+        30.96
+      ],
+      "pcm_sha": [
+        "fd30ead8070ac2b894945857c2cda0826c389cfea71322c9f91328388e329ca0",
+        "5a55efa992b2cb97d36e390649ebde0a47903171fe71afbb19e039abb57536f9",
+        "6dbb2dba8ef299a421c60b64ef15b5419e65a9fabfd0c62f849bcb0536a3ad9a",
+        "d902f1d8da16bb299721e2617314d0d2d017b05298352c7d41d40fb49a43d4ca",
+        "68755fa5fd87995cad3c7e3e6dd0badbbd637206e8dae2e52f7f2e6e48fb2e83",
+        "de554f296c94c014369c0abbee7c962fb247802abd2dc9b3ae3841ecd51b6298",
+        "103447566fbbf35cf76382b5abe8abda99c8457e3eaf325529c20f562d49ebe6",
+        "5abc6fdc77f85c06ce6bdb3f816ee623f27bb59e53de0d7edf98f3e3ac609fda"
+      ],
+      "text_sha": [
+        "334dad303253f0391559d52857980cd7e6b3634345e1406b2a37ace677c1cef7",
+        "bd8f8d33678b811118e38874100f305f54b4acf5dc89a6fab7fec2d14bb0ff40",
+        "b7ca1febf1ddf816ee97ff8b3e1c691b48600accc1b56fb0e23c9676572b0d7b",
+        "c73b2b985458a2fe73b89ad6735f1078d24d4ab4680db6d58b656e550c917039",
+        "57bd92cc92db26ae8a1acc6b89994a85edd033b50c9ad3db73055b7568286d7e",
+        "1711258298045d64f9cce7139a7a856a51dd83ce0147f689bd105d7e28196075",
+        "86ef6dffd4fd437f2d2ecfccc5721a86da157bd678b666bf4da215d452d3ea0d",
+        "8db64fd6fcb3cd5bde9cf8f7ce93d56301786dd4dc3b25b08d63f258280dcf47"
+      ],
+      "text_output_width": 214,
+      "unix": 1796958103.5640585
+    },
+    {
+      "event": "measurement",
+      "batch": 8,
+      "actual_input_batch": 8,
+      "group": 2,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        648,
+        240,
+        917,
+        479,
+        1061,
+        1080,
+        541,
+        896
+      ],
+      "total_s": 126.52842726499966,
+      "preprocess_s": 0.47177463800016994,
+      "stage_s": {
+        "thinker": 5.782348861999708,
+        "talker": 73.92847504700057,
+        "token2wav": 46.33520380199843
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 8
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1531
+        ],
+        [
+          1,
+          2017
+        ],
+        [
+          1,
+          1604
+        ],
+        [
+          1,
+          3112
+        ],
+        [
+          1,
+          1542
+        ],
+        [
+          1,
+          1175
+        ],
+        [
+          1,
+          3292
+        ],
+        [
+          1,
+          1548
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2350,
+          80
+        ],
+        [
+          1,
+          3062,
+          80
+        ],
+        [
+          1,
+          3084,
+          80
+        ],
+        [
+          1,
+          3096,
+          80
+        ],
+        [
+          1,
+          3208,
+          80
+        ],
+        [
+          1,
+          4034,
+          80
+        ],
+        [
+          1,
+          6224,
+          80
+        ],
+        [
+          1,
+          6584,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 23.55467128753662,
+      "peak_reserved_gib": 51.318359375,
+      "audio_s": [
+        30.62,
+        40.34,
+        32.08,
+        62.24,
+        30.84,
+        23.5,
+        65.84,
+        30.96
+      ],
+      "pcm_sha": [
+        "fd30ead8070ac2b894945857c2cda0826c389cfea71322c9f91328388e329ca0",
+        "5a55efa992b2cb97d36e390649ebde0a47903171fe71afbb19e039abb57536f9",
+        "6dbb2dba8ef299a421c60b64ef15b5419e65a9fabfd0c62f849bcb0536a3ad9a",
+        "d902f1d8da16bb299721e2617314d0d2d017b05298352c7d41d40fb49a43d4ca",
+        "68755fa5fd87995cad3c7e3e6dd0badbbd637206e8dae2e52f7f2e6e48fb2e83",
+        "de554f296c94c014369c0abbee7c962fb247802abd2dc9b3ae3841ecd51b6298",
+        "103447566fbbf35cf76382b5abe8abda99c8457e3eaf325529c20f562d49ebe6",
+        "5abc6fdc77f85c06ce6bdb3f816ee623f27bb59e53de0d7edf98f3e3ac609fda"
+      ],
+      "text_sha": [
+        "334dad303253f0391559d52857980cd7e6b3634345e1406b2a37ace677c1cef7",
+        "bd8f8d33678b811118e38874100f305f54b4acf5dc89a6fab7fec2d14bb0ff40",
+        "b7ca1febf1ddf816ee97ff8b3e1c691b48600accc1b56fb0e23c9676572b0d7b",
+        "c73b2b985458a2fe73b89ad6735f1078d24d4ab4680db6d58b656e550c917039",
+        "57bd92cc92db26ae8a1acc6b89994a85edd033b50c9ad3db73055b7568286d7e",
+        "1711258298045d64f9cce7139a7a856a51dd83ce0147f689bd105d7e28196075",
+        "86ef6dffd4fd437f2d2ecfccc5721a86da157bd678b666bf4da215d452d3ea0d",
+        "8db64fd6fcb3cd5bde9cf8f7ce93d56301786dd4dc3b25b08d63f258280dcf47"
+      ],
+      "text_output_width": 214,
+      "unix": 1796958230.1303694
+    },
+    {
+      "event": "parity",
+      "group": 2,
+      "text_exact": true,
+      "pcm_exact": true,
+      "unix": 1796958230.1395884
+    },
+    {
+      "event": "completed",
+      "unix": 1796958230.1473255
+    }
+  ],
+  "batch1_4_execution_records": [
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 0,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        342
+      ],
+      "total_s": 49.53794400200002,
+      "preprocess_s": 0.0486966770000663,
+      "stage_s": {
+        "thinker": 2.6353645509999524,
+        "talker": 33.54389203000005,
+        "token2wav": 13.302600651000034
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1971
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          3942,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 25.414300441741943,
+      "peak_reserved_gib": 28.458984375,
+      "audio_s": [
+        39.42
+      ],
+      "pcm_sha": [
+        "aa174a21adb4b6f1fc68f801771a3c959a2f897b6e8be6c2703bd82f1eb108f9"
+      ],
+      "text_sha": [
+        "6bbffaa7e039b18fef5429ee0293f0c62efb68535a91e6329c86f82e72cfb7d0"
+      ],
+      "text_output_width": 122,
+      "unix": 1796953520.5060112
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 1,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        64
+      ],
+      "total_s": 23.74020223499997,
+      "preprocess_s": 0.055043434000026537,
+      "stage_s": {
+        "thinker": 1.5979716770000323,
+        "talker": 17.844944910000095,
+        "token2wav": 4.23810108400005
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1042
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2084,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.302332401275635,
+      "peak_reserved_gib": 28.458984375,
+      "audio_s": [
+        20.84
+      ],
+      "pcm_sha": [
+        "38566124adfaa7c3b335aef4385d978ee77f9603015949b4d47c0f82c91edb6f"
+      ],
+      "text_sha": [
+        "f7fa2e377bfd3d178227e4ddc16039e04747cd4e66847670279a64d04421bc5e"
+      ],
+      "text_output_width": 82,
+      "unix": 1796953544.2649999
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 2,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        1097
+      ],
+      "total_s": 82.69982983199998,
+      "preprocess_s": 0.050334656000018185,
+      "stage_s": {
+        "thinker": 3.37631020799995,
+        "talker": 48.84614776700005,
+        "token2wav": 30.419523236000032
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2879
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          5758,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 30.38274621963501,
+      "peak_reserved_gib": 36.3671875,
+      "audio_s": [
+        57.58
+      ],
+      "pcm_sha": [
+        "406990ee0842fcc5ebdcc573736c0fe2a8ac8262765ec089706f3b7401eeedcf"
+      ],
+      "text_sha": [
+        "06d4eef58dc8cd084e5d304adb5c89a912d7feb269e2bcd75e9330bc2eaef233"
+      ],
+      "text_output_width": 155,
+      "unix": 1796953626.9849174
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 3,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        747
+      ],
+      "total_s": 53.480693707,
+      "preprocess_s": 0.048833005999995294,
+      "stage_s": {
+        "thinker": 2.678937835000056,
+        "talker": 34.285923271,
+        "token2wav": 16.460343626000054
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2049
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          4098,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 25.786632537841797,
+      "peak_reserved_gib": 36.3671875,
+      "audio_s": [
+        40.98
+      ],
+      "pcm_sha": [
+        "65caeec09382a1dc838cf5180831ff6badda4d1ec39fb34963a5f8dedf494137"
+      ],
+      "text_sha": [
+        "7209ba0d1a602eeee465598df900e2f8c9e9159c45b6a3ded65ae567cdd9bdf0"
+      ],
+      "text_output_width": 137,
+      "unix": 1796953680.4841633
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 4,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        648
+      ],
+      "total_s": 35.40929607500004,
+      "preprocess_s": 0.05618104699999549,
+      "stage_s": {
+        "thinker": 2.406233842000006,
+        "talker": 25.506601456,
+        "token2wav": 7.4335350459999745
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1502
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          3004,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 23.59852409362793,
+      "peak_reserved_gib": 36.3671875,
+      "audio_s": [
+        30.04
+      ],
+      "pcm_sha": [
+        "f4b1acc91e003eb3cd647bc2e78a4d2fc064df22f847e70db8b132e7c40ba8c9"
+      ],
+      "text_sha": [
+        "2b6bdbec9709a63c2f393c2c624da487513640c510088d12ad57ae865c9cf136"
+      ],
+      "text_output_width": 122,
+      "unix": 1796953715.9079301
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 5,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        240
+      ],
+      "total_s": 54.58193377500004,
+      "preprocess_s": 0.0557019410000521,
+      "stage_s": {
+        "thinker": 2.531270014000029,
+        "talker": 35.30175978,
+        "token2wav": 16.686779530999956
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2070
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          4140,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 25.87263584136963,
+      "peak_reserved_gib": 36.3671875,
+      "audio_s": [
+        41.4
+      ],
+      "pcm_sha": [
+        "2f80e3fb47b11fc154f01d345c7f8f8c352344e870823e1909b53d4ed3ceaa34"
+      ],
+      "text_sha": [
+        "257ae627065138a8f63cd78625352360bb88873c7254a63f88ea06c5f403f6b2"
+      ],
+      "text_output_width": 130,
+      "unix": 1796953770.510178
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 6,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        917
+      ],
+      "total_s": 32.46683003700002,
+      "preprocess_s": 0.054402106999987154,
+      "stage_s": {
+        "thinker": 2.2319460429999936,
+        "talker": 24.80573933200003,
+        "token2wav": 5.369020100000057
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1468
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2936,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.46943187713623,
+      "peak_reserved_gib": 36.3671875,
+      "audio_s": [
+        29.36
+      ],
+      "pcm_sha": [
+        "0d9911c90383a4dbb29604ee99559fe11b7b3916222f656cabd2fef49ed88a28"
+      ],
+      "text_sha": [
+        "464c8f8588301a0842b1c8631807dc9940ef379e0fa0c84aa4947086335e66e6"
+      ],
+      "text_output_width": 112,
+      "unix": 1796953802.9952922
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 7,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        479
+      ],
+      "total_s": 96.147928729,
+      "preprocess_s": 0.05806235000000015,
+      "stage_s": {
+        "thinker": 4.202386373000081,
+        "talker": 59.135519947000034,
+        "token2wav": 32.74201446299992
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          3432
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          6864,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 28.748374462127686,
+      "peak_reserved_gib": 41.984375,
+      "audio_s": [
+        68.64
+      ],
+      "pcm_sha": [
+        "7a7fb96832c1c5a25634253268e67c04a9725d1b33838211e157ab11288f57aa"
+      ],
+      "text_sha": [
+        "36a36bc2aa94135992800d52d3374f8c6ec0a80d31e50c1f0f4f07a5ec7aa24c"
+      ],
+      "text_output_width": 209,
+      "unix": 1796953899.1681342
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 8,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        1061
+      ],
+      "total_s": 36.47796890999996,
+      "preprocess_s": 0.056100934000028246,
+      "stage_s": {
+        "thinker": 2.0739711410000155,
+        "talker": 26.184782574999986,
+        "token2wav": 8.156430789999945
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1531
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          3062,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 23.70036220550537,
+      "peak_reserved_gib": 41.984375,
+      "audio_s": [
+        30.62
+      ],
+      "pcm_sha": [
+        "3c0d34da1db2f1a0e13d256a6c2a267b85b68839d06322743ef549a32363863a"
+      ],
+      "text_sha": [
+        "edbc41ec70b3c0ea0e86b5b56e947a14fd24a2c7d66d0f4fb368fbe1e9d63ab9"
+      ],
+      "text_output_width": 103,
+      "unix": 1796953935.6672397
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 9,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        1080
+      ],
+      "total_s": 19.651496343000076,
+      "preprocess_s": 0.056803973999990376,
+      "stage_s": {
+        "thinker": 1.586956680999947,
+        "talker": 14.823596882000174,
+        "token2wav": 3.1796720979998554
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          865
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          1730,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.88405418395996,
+      "peak_reserved_gib": 41.984375,
+      "audio_s": [
+        17.3
+      ],
+      "pcm_sha": [
+        "7d1a2e14b84fe027b69bd4531d1d4667613357678bc3fff702618503dd58cc39"
+      ],
+      "text_sha": [
+        "049ac2f858335f4dd164f012262da3287f8820011be2b34ebc7575d19663266c"
+      ],
+      "text_output_width": 79,
+      "unix": 1796953955.3383384
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 10,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        541
+      ],
+      "total_s": 93.04530439799987,
+      "preprocess_s": 0.05169525199994496,
+      "stage_s": {
+        "thinker": 3.681888828999945,
+        "talker": 53.741900375999876,
+        "token2wav": 35.560519372000044
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          3107
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          6214,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 31.922541618347168,
+      "peak_reserved_gib": 46.58984375,
+      "audio_s": [
+        62.14
+      ],
+      "pcm_sha": [
+        "4c96a41dae5d8b5157c4c445c01107b60b93139604fc126e6d32d0eb6a2f2c46"
+      ],
+      "text_sha": [
+        "2308d5f8336df3eb483e5de0f582d6e0f655c4152f297eb4d2b486c82dacf55e"
+      ],
+      "text_output_width": 189,
+      "unix": 1796954048.405292
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 11,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        896
+      ],
+      "total_s": 27.529719388000103,
+      "preprocess_s": 0.05473613200001637,
+      "stage_s": {
+        "thinker": 1.9238990979999926,
+        "talker": 21.228483177000044,
+        "token2wav": 4.317079175999879
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1244
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2488,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.05928325653076,
+      "peak_reserved_gib": 46.58984375,
+      "audio_s": [
+        24.88
+      ],
+      "pcm_sha": [
+        "4af6610e0e358f898725cf53a471756ea6f957b1d7d7ae1a509789979d765ae2"
+      ],
+      "text_sha": [
+        "15b54ffe780beea684bcda569f17266ace184d15f5ba3d9fab37efc540b635b0"
+      ],
+      "text_output_width": 96,
+      "unix": 1796954075.9547644
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 12,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        342
+      ],
+      "total_s": 49.16292750799994,
+      "preprocess_s": 0.0529310169999917,
+      "stage_s": {
+        "thinker": 2.447038048999957,
+        "talker": 33.35704606200011,
+        "token2wav": 13.299231438999868
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1971
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          3942,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 25.414300441741943,
+      "peak_reserved_gib": 46.58984375,
+      "audio_s": [
+        39.42
+      ],
+      "pcm_sha": [
+        "aa174a21adb4b6f1fc68f801771a3c959a2f897b6e8be6c2703bd82f1eb108f9"
+      ],
+      "text_sha": [
+        "6bbffaa7e039b18fef5429ee0293f0c62efb68535a91e6329c86f82e72cfb7d0"
+      ],
+      "text_output_width": 122,
+      "unix": 1796954125.1397412
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 13,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        64
+      ],
+      "total_s": 23.500994552000066,
+      "preprocess_s": 0.048127930999953605,
+      "stage_s": {
+        "thinker": 1.6065158639999026,
+        "talker": 17.605555133000053,
+        "token2wav": 4.235994149999897
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1042
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2084,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.302332401275635,
+      "peak_reserved_gib": 46.58984375,
+      "audio_s": [
+        20.84
+      ],
+      "pcm_sha": [
+        "38566124adfaa7c3b335aef4385d978ee77f9603015949b4d47c0f82c91edb6f"
+      ],
+      "text_sha": [
+        "f7fa2e377bfd3d178227e4ddc16039e04747cd4e66847670279a64d04421bc5e"
+      ],
+      "text_output_width": 82,
+      "unix": 1796954148.6607442
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 14,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        1097
+      ],
+      "total_s": 82.43404020100002,
+      "preprocess_s": 0.05423856899983548,
+      "stage_s": {
+        "thinker": 3.060436492000008,
+        "talker": 48.89366463100009,
+        "token2wav": 30.417701347000047
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2879
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          5758,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 30.38274621963501,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        57.58
+      ],
+      "pcm_sha": [
+        "406990ee0842fcc5ebdcc573736c0fe2a8ac8262765ec089706f3b7401eeedcf"
+      ],
+      "text_sha": [
+        "06d4eef58dc8cd084e5d304adb5c89a912d7feb269e2bcd75e9330bc2eaef233"
+      ],
+      "text_output_width": 155,
+      "unix": 1796954231.1197228
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 15,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        747
+      ],
+      "total_s": 54.24563006099993,
+      "preprocess_s": 0.052026946000069074,
+      "stage_s": {
+        "thinker": 2.7893103900000824,
+        "talker": 34.93593605900014,
+        "token2wav": 16.45992270900001
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2049
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          4098,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 25.786632537841797,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        40.98
+      ],
+      "pcm_sha": [
+        "65caeec09382a1dc838cf5180831ff6badda4d1ec39fb34963a5f8dedf494137"
+      ],
+      "text_sha": [
+        "7209ba0d1a602eeee465598df900e2f8c9e9159c45b6a3ded65ae567cdd9bdf0"
+      ],
+      "text_output_width": 137,
+      "unix": 1796954285.389425
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 16,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        648
+      ],
+      "total_s": 35.08762415399997,
+      "preprocess_s": 0.05375666000009005,
+      "stage_s": {
+        "thinker": 2.3643210420000287,
+        "talker": 25.23008889799985,
+        "token2wav": 7.43243482999992
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1502
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          3004,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 23.59852409362793,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        30.04
+      ],
+      "pcm_sha": [
+        "f4b1acc91e003eb3cd647bc2e78a4d2fc064df22f847e70db8b132e7c40ba8c9"
+      ],
+      "text_sha": [
+        "2b6bdbec9709a63c2f393c2c624da487513640c510088d12ad57ae865c9cf136"
+      ],
+      "text_output_width": 122,
+      "unix": 1796954320.4982677
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 17,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        240
+      ],
+      "total_s": 53.805965876999835,
+      "preprocess_s": 0.05555866299982881,
+      "stage_s": {
+        "thinker": 2.599338923999994,
+        "talker": 34.45809460500004,
+        "token2wav": 16.685634010000058
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2070
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          4140,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 25.87263584136963,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        41.4
+      ],
+      "pcm_sha": [
+        "2f80e3fb47b11fc154f01d345c7f8f8c352344e870823e1909b53d4ed3ceaa34"
+      ],
+      "text_sha": [
+        "257ae627065138a8f63cd78625352360bb88873c7254a63f88ea06c5f403f6b2"
+      ],
+      "text_output_width": 130,
+      "unix": 1796954374.3172562
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 18,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        917
+      ],
+      "total_s": 32.460947142999885,
+      "preprocess_s": 0.054552976999957536,
+      "stage_s": {
+        "thinker": 2.2274929019999945,
+        "talker": 24.803919162000057,
+        "token2wav": 5.367311800000152
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1468
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2936,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.46943187713623,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        29.36
+      ],
+      "pcm_sha": [
+        "0d9911c90383a4dbb29604ee99559fe11b7b3916222f656cabd2fef49ed88a28"
+      ],
+      "text_sha": [
+        "464c8f8588301a0842b1c8631807dc9940ef379e0fa0c84aa4947086335e66e6"
+      ],
+      "text_output_width": 112,
+      "unix": 1796954406.7992363
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 19,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        479
+      ],
+      "total_s": 94.50501133800003,
+      "preprocess_s": 0.0548893229999976,
+      "stage_s": {
+        "thinker": 4.074154789999966,
+        "talker": 57.626690328999985,
+        "token2wav": 32.739022046999935
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          3432
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          6864,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 28.748374462127686,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        68.64
+      ],
+      "pcm_sha": [
+        "7a7fb96832c1c5a25634253268e67c04a9725d1b33838211e157ab11288f57aa"
+      ],
+      "text_sha": [
+        "36a36bc2aa94135992800d52d3374f8c6ec0a80d31e50c1f0f4f07a5ec7aa24c"
+      ],
+      "text_output_width": 209,
+      "unix": 1796954501.3322532
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 20,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        1061
+      ],
+      "total_s": 35.756007310000086,
+      "preprocess_s": 0.05606273300008979,
+      "stage_s": {
+        "thinker": 2.049116455000103,
+        "talker": 25.49139395799989,
+        "token2wav": 8.153314279000142
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1531
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          3062,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 23.70036220550537,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        30.62
+      ],
+      "pcm_sha": [
+        "3c0d34da1db2f1a0e13d256a6c2a267b85b68839d06322743ef549a32363863a"
+      ],
+      "text_sha": [
+        "edbc41ec70b3c0ea0e86b5b56e947a14fd24a2c7d66d0f4fb368fbe1e9d63ab9"
+      ],
+      "text_output_width": 103,
+      "unix": 1796954537.1056094
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 21,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        1080
+      ],
+      "total_s": 19.499006507000104,
+      "preprocess_s": 0.05480484500003513,
+      "stage_s": {
+        "thinker": 1.5507803909999893,
+        "talker": 14.709097437000082,
+        "token2wav": 3.179818479000005
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          865
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          1730,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.88405418395996,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        17.3
+      ],
+      "pcm_sha": [
+        "7d1a2e14b84fe027b69bd4531d1d4667613357678bc3fff702618503dd58cc39"
+      ],
+      "text_sha": [
+        "049ac2f858335f4dd164f012262da3287f8820011be2b34ebc7575d19663266c"
+      ],
+      "text_output_width": 79,
+      "unix": 1796954556.6223192
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 22,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        541
+      ],
+      "total_s": 91.07290158900014,
+      "preprocess_s": 0.0517290090001552,
+      "stage_s": {
+        "thinker": 3.724822662999941,
+        "talker": 51.72896459799995,
+        "token2wav": 35.55779466299987
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          3107
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          6214,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 31.922541618347168,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        62.14
+      ],
+      "pcm_sha": [
+        "4c96a41dae5d8b5157c4c445c01107b60b93139604fc126e6d32d0eb6a2f2c46"
+      ],
+      "text_sha": [
+        "2308d5f8336df3eb483e5de0f582d6e0f655c4152f297eb4d2b486c82dacf55e"
+      ],
+      "text_output_width": 189,
+      "unix": 1796954647.7186182
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 23,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        896
+      ],
+      "total_s": 27.234768880000047,
+      "preprocess_s": 0.05647386900000129,
+      "stage_s": {
+        "thinker": 1.9030839800000194,
+        "talker": 20.952996485000085,
+        "token2wav": 4.315866424999967
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1244
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2488,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.05928325653076,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        24.88
+      ],
+      "pcm_sha": [
+        "4af6610e0e358f898725cf53a471756ea6f957b1d7d7ae1a509789979d765ae2"
+      ],
+      "text_sha": [
+        "15b54ffe780beea684bcda569f17266ace184d15f5ba3d9fab37efc540b635b0"
+      ],
+      "text_output_width": 96,
+      "unix": 1796954674.971765
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 0,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        342
+      ],
+      "total_s": 40.69885804799992,
+      "preprocess_s": 0.05370208699991963,
+      "stage_s": {
+        "thinker": 2.3768081629998505,
+        "talker": 33.04681131099983,
+        "token2wav": 5.214643080000087
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1971
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          3942,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.87830400466919,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        39.42
+      ],
+      "pcm_sha": [
+        "aa174a21adb4b6f1fc68f801771a3c959a2f897b6e8be6c2703bd82f1eb108f9"
+      ],
+      "text_sha": [
+        "6bbffaa7e039b18fef5429ee0293f0c62efb68535a91e6329c86f82e72cfb7d0"
+      ],
+      "text_output_width": 122,
+      "unix": 1796954715.7045615
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 1,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        64
+      ],
+      "total_s": 21.51899501999992,
+      "preprocess_s": 0.05271530499999244,
+      "stage_s": {
+        "thinker": 1.6044464130000051,
+        "talker": 17.589623153000048,
+        "token2wav": 2.2673458520000622
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1042
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2084,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.499783039093018,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        20.84
+      ],
+      "pcm_sha": [
+        "38566124adfaa7c3b335aef4385d978ee77f9603015949b4d47c0f82c91edb6f"
+      ],
+      "text_sha": [
+        "f7fa2e377bfd3d178227e4ddc16039e04747cd4e66847670279a64d04421bc5e"
+      ],
+      "text_output_width": 82,
+      "unix": 1796954737.2403538
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 2,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        1097
+      ],
+      "total_s": 59.01919324800019,
+      "preprocess_s": 0.04877021600009357,
+      "stage_s": {
+        "thinker": 3.036772850000034,
+        "talker": 46.60858852699994,
+        "token2wav": 9.316224545000068
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2879
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          5758,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.334103107452393,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        57.58
+      ],
+      "pcm_sha": [
+        "406990ee0842fcc5ebdcc573736c0fe2a8ac8262765ec089706f3b7401eeedcf"
+      ],
+      "text_sha": [
+        "06d4eef58dc8cd084e5d304adb5c89a912d7feb269e2bcd75e9330bc2eaef233"
+      ],
+      "text_output_width": 155,
+      "unix": 1796954796.2818663
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 3,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        747
+      ],
+      "total_s": 42.772814615000016,
+      "preprocess_s": 0.055056061999948724,
+      "stage_s": {
+        "thinker": 2.669129019000138,
+        "talker": 34.32268431499983,
+        "token2wav": 5.718715133999922
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2049
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          4098,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.932799816131592,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        40.98
+      ],
+      "pcm_sha": [
+        "65caeec09382a1dc838cf5180831ff6badda4d1ec39fb34963a5f8dedf494137"
+      ],
+      "text_sha": [
+        "7209ba0d1a602eeee465598df900e2f8c9e9159c45b6a3ded65ae567cdd9bdf0"
+      ],
+      "text_output_width": 137,
+      "unix": 1796954839.0710292
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 4,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        648
+      ],
+      "total_s": 30.36723866699981,
+      "preprocess_s": 0.052904556999919805,
+      "stage_s": {
+        "thinker": 2.191179934000047,
+        "talker": 24.738391942999897,
+        "token2wav": 3.376963677999811
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1502
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          3004,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.68102788925171,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        30.04
+      ],
+      "pcm_sha": [
+        "f4b1acc91e003eb3cd647bc2e78a4d2fc064df22f847e70db8b132e7c40ba8c9"
+      ],
+      "text_sha": [
+        "2b6bdbec9709a63c2f393c2c624da487513640c510088d12ad57ae865c9cf136"
+      ],
+      "text_output_width": 122,
+      "unix": 1796954869.4581745
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 5,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        240
+      ],
+      "total_s": 40.45619695000005,
+      "preprocess_s": 0.05440031300008741,
+      "stage_s": {
+        "thinker": 2.510203161000163,
+        "talker": 32.157231078999985,
+        "token2wav": 5.727388396999913
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2070
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          4140,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.933061122894287,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        41.4
+      ],
+      "pcm_sha": [
+        "2f80e3fb47b11fc154f01d345c7f8f8c352344e870823e1909b53d4ed3ceaa34"
+      ],
+      "text_sha": [
+        "257ae627065138a8f63cd78625352360bb88873c7254a63f88ea06c5f403f6b2"
+      ],
+      "text_output_width": 130,
+      "unix": 1796954909.9360769
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 6,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        917
+      ],
+      "total_s": 28.678127022999888,
+      "preprocess_s": 0.052035071999853244,
+      "stage_s": {
+        "thinker": 2.0895372239999688,
+        "talker": 23.278042271999993,
+        "token2wav": 3.252488208999921
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1468
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2936,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.655625820159912,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        29.36
+      ],
+      "pcm_sha": [
+        "0d9911c90383a4dbb29604ee99559fe11b7b3916222f656cabd2fef49ed88a28"
+      ],
+      "text_sha": [
+        "464c8f8588301a0842b1c8631807dc9940ef379e0fa0c84aa4947086335e66e6"
+      ],
+      "text_output_width": 112,
+      "unix": 1796954938.63134
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 7,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        479
+      ],
+      "total_s": 69.62892708200025,
+      "preprocess_s": 0.05082113899993601,
+      "stage_s": {
+        "thinker": 3.7724448960000245,
+        "talker": 53.5198405000001,
+        "token2wav": 12.275351608000165
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          3432
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          6864,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.628487586975098,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        68.64
+      ],
+      "pcm_sha": [
+        "7a7fb96832c1c5a25634253268e67c04a9725d1b33838211e157ab11288f57aa"
+      ],
+      "text_sha": [
+        "36a36bc2aa94135992800d52d3374f8c6ec0a80d31e50c1f0f4f07a5ec7aa24c"
+      ],
+      "text_output_width": 209,
+      "unix": 1796955008.2849677
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 8,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        1061
+      ],
+      "total_s": 31.72743609400004,
+      "preprocess_s": 0.050202350999825285,
+      "stage_s": {
+        "thinker": 2.0399743339999077,
+        "talker": 25.712116609000077,
+        "token2wav": 3.919166045000111
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1531
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          3062,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.697675704956055,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        30.62
+      ],
+      "pcm_sha": [
+        "3c0d34da1db2f1a0e13d256a6c2a267b85b68839d06322743ef549a32363863a"
+      ],
+      "text_sha": [
+        "edbc41ec70b3c0ea0e86b5b56e947a14fd24a2c7d66d0f4fb368fbe1e9d63ab9"
+      ],
+      "text_output_width": 103,
+      "unix": 1796955040.0315874
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 9,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        1080
+      ],
+      "total_s": 18.032852464999905,
+      "preprocess_s": 0.05268884599990997,
+      "stage_s": {
+        "thinker": 1.5371485089999624,
+        "talker": 14.598849789999804,
+        "token2wav": 1.838727433999793
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          865
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          1730,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.386050701141357,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        17.3
+      ],
+      "pcm_sha": [
+        "7d1a2e14b84fe027b69bd4531d1d4667613357678bc3fff702618503dd58cc39"
+      ],
+      "text_sha": [
+        "049ac2f858335f4dd164f012262da3287f8820011be2b34ebc7575d19663266c"
+      ],
+      "text_output_width": 79,
+      "unix": 1796955058.0810266
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 10,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        541
+      ],
+      "total_s": 66.0130953429998,
+      "preprocess_s": 0.05468326900017928,
+      "stage_s": {
+        "thinker": 3.717951725000148,
+        "talker": 51.29033289400013,
+        "token2wav": 10.939444314000411
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          3107
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          6214,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.458187103271484,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        62.14
+      ],
+      "pcm_sha": [
+        "4c96a41dae5d8b5157c4c445c01107b60b93139604fc126e6d32d0eb6a2f2c46"
+      ],
+      "text_sha": [
+        "2308d5f8336df3eb483e5de0f582d6e0f655c4152f297eb4d2b486c82dacf55e"
+      ],
+      "text_output_width": 189,
+      "unix": 1796955124.1177306
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 11,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        896
+      ],
+      "total_s": 25.44386855799985,
+      "preprocess_s": 0.055504333000044426,
+      "stage_s": {
+        "thinker": 1.88352628299981,
+        "talker": 20.72290898700021,
+        "token2wav": 2.7753964149997046
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1244
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2488,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.543949604034424,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        24.88
+      ],
+      "pcm_sha": [
+        "4af6610e0e358f898725cf53a471756ea6f957b1d7d7ae1a509789979d765ae2"
+      ],
+      "text_sha": [
+        "15b54ffe780beea684bcda569f17266ace184d15f5ba3d9fab37efc540b635b0"
+      ],
+      "text_output_width": 96,
+      "unix": 1796955149.5823328
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 12,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        342
+      ],
+      "total_s": 40.66573454099989,
+      "preprocess_s": 0.056550983999841264,
+      "stage_s": {
+        "thinker": 2.411320938999779,
+        "talker": 32.975068701000055,
+        "token2wav": 5.215920929999811
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1971
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          3942,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.87830400466919,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        39.42
+      ],
+      "pcm_sha": [
+        "aa174a21adb4b6f1fc68f801771a3c959a2f897b6e8be6c2703bd82f1eb108f9"
+      ],
+      "text_sha": [
+        "6bbffaa7e039b18fef5429ee0293f0c62efb68535a91e6329c86f82e72cfb7d0"
+      ],
+      "text_output_width": 122,
+      "unix": 1796955190.2665632
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 13,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        64
+      ],
+      "total_s": 21.287845176000246,
+      "preprocess_s": 0.05643691700015552,
+      "stage_s": {
+        "thinker": 1.5787489160002224,
+        "talker": 17.3792413770002,
+        "token2wav": 2.2686818719998882
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1042
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2084,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.499783039093018,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        20.84
+      ],
+      "pcm_sha": [
+        "38566124adfaa7c3b335aef4385d978ee77f9603015949b4d47c0f82c91edb6f"
+      ],
+      "text_sha": [
+        "f7fa2e377bfd3d178227e4ddc16039e04747cd4e66847670279a64d04421bc5e"
+      ],
+      "text_output_width": 82,
+      "unix": 1796955211.5729344
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 14,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        1097
+      ],
+      "total_s": 61.24755472600009,
+      "preprocess_s": 0.05357696900000519,
+      "stage_s": {
+        "thinker": 3.0089281580003444,
+        "talker": 48.853229760999966,
+        "token2wav": 9.323450048999803
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2879
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          5758,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.334103107452393,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        57.58
+      ],
+      "pcm_sha": [
+        "406990ee0842fcc5ebdcc573736c0fe2a8ac8262765ec089706f3b7401eeedcf"
+      ],
+      "text_sha": [
+        "06d4eef58dc8cd084e5d304adb5c89a912d7feb269e2bcd75e9330bc2eaef233"
+      ],
+      "text_output_width": 155,
+      "unix": 1796955272.8402863
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 15,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        747
+      ],
+      "total_s": 42.6758683019998,
+      "preprocess_s": 0.052529862000028515,
+      "stage_s": {
+        "thinker": 2.6840114010001344,
+        "talker": 34.20346939399997,
+        "token2wav": 5.728134235000198
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2049
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          4098,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.932799816131592,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        40.98
+      ],
+      "pcm_sha": [
+        "65caeec09382a1dc838cf5180831ff6badda4d1ec39fb34963a5f8dedf494137"
+      ],
+      "text_sha": [
+        "7209ba0d1a602eeee465598df900e2f8c9e9159c45b6a3ded65ae567cdd9bdf0"
+      ],
+      "text_output_width": 137,
+      "unix": 1796955315.5383248
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 16,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        648
+      ],
+      "total_s": 31.154267639999944,
+      "preprocess_s": 0.04992392500025744,
+      "stage_s": {
+        "thinker": 2.3799169480003,
+        "talker": 25.337617789999967,
+        "token2wav": 3.3798365689999628
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1502
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          3004,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.68102788925171,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        30.04
+      ],
+      "pcm_sha": [
+        "f4b1acc91e003eb3cd647bc2e78a4d2fc064df22f847e70db8b132e7c40ba8c9"
+      ],
+      "text_sha": [
+        "2b6bdbec9709a63c2f393c2c624da487513640c510088d12ad57ae865c9cf136"
+      ],
+      "text_output_width": 122,
+      "unix": 1796955346.7078567
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 17,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        240
+      ],
+      "total_s": 41.84326167600011,
+      "preprocess_s": 0.056111596999926405,
+      "stage_s": {
+        "thinker": 2.60286641599987,
+        "talker": 33.447465066000404,
+        "token2wav": 5.7292591980003635
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          2070
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          4140,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.933061122894287,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        41.4
+      ],
+      "pcm_sha": [
+        "2f80e3fb47b11fc154f01d345c7f8f8c352344e870823e1909b53d4ed3ceaa34"
+      ],
+      "text_sha": [
+        "257ae627065138a8f63cd78625352360bb88873c7254a63f88ea06c5f403f6b2"
+      ],
+      "text_output_width": 130,
+      "unix": 1796955388.5716207
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 18,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        917
+      ],
+      "total_s": 29.06821739199995,
+      "preprocess_s": 0.05095967400029622,
+      "stage_s": {
+        "thinker": 2.056416639999952,
+        "talker": 23.703649709000274,
+        "token2wav": 3.250844480000069
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1468
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2936,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.655625820159912,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        29.36
+      ],
+      "pcm_sha": [
+        "0d9911c90383a4dbb29604ee99559fe11b7b3916222f656cabd2fef49ed88a28"
+      ],
+      "text_sha": [
+        "464c8f8588301a0842b1c8631807dc9940ef379e0fa0c84aa4947086335e66e6"
+      ],
+      "text_output_width": 112,
+      "unix": 1796955417.6564982
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 19,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        479
+      ],
+      "total_s": 68.8431389719999,
+      "preprocess_s": 0.047130464000019856,
+      "stage_s": {
+        "thinker": 3.815650143000312,
+        "talker": 52.702262948000225,
+        "token2wav": 12.268065300999751
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          3432
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          6864,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.628487586975098,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        68.64
+      ],
+      "pcm_sha": [
+        "7a7fb96832c1c5a25634253268e67c04a9725d1b33838211e157ab11288f57aa"
+      ],
+      "text_sha": [
+        "36a36bc2aa94135992800d52d3374f8c6ec0a80d31e50c1f0f4f07a5ec7aa24c"
+      ],
+      "text_output_width": 209,
+      "unix": 1796955486.523616
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 20,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        1061
+      ],
+      "total_s": 30.251631414000258,
+      "preprocess_s": 0.046151322000241635,
+      "stage_s": {
+        "thinker": 1.7662331490000724,
+        "talker": 24.517153095999674,
+        "token2wav": 3.9160262109999167
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1531
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          3062,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.697675704956055,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        30.62
+      ],
+      "pcm_sha": [
+        "3c0d34da1db2f1a0e13d256a6c2a267b85b68839d06322743ef549a32363863a"
+      ],
+      "text_sha": [
+        "edbc41ec70b3c0ea0e86b5b56e947a14fd24a2c7d66d0f4fb368fbe1e9d63ab9"
+      ],
+      "text_output_width": 103,
+      "unix": 1796955516.7886987
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 21,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        1080
+      ],
+      "total_s": 18.223433300000124,
+      "preprocess_s": 0.048230295999928785,
+      "stage_s": {
+        "thinker": 1.496649559999696,
+        "talker": 14.838575568999659,
+        "token2wav": 1.8343507479999062
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          865
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          1730,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.386050701141357,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        17.3
+      ],
+      "pcm_sha": [
+        "7d1a2e14b84fe027b69bd4531d1d4667613357678bc3fff702618503dd58cc39"
+      ],
+      "text_sha": [
+        "049ac2f858335f4dd164f012262da3287f8820011be2b34ebc7575d19663266c"
+      ],
+      "text_output_width": 79,
+      "unix": 1796955535.0269747
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 22,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        541
+      ],
+      "total_s": 63.03767812399974,
+      "preprocess_s": 0.059521216999655735,
+      "stage_s": {
+        "thinker": 3.61234259999992,
+        "talker": 48.42093680200014,
+        "token2wav": 10.935596898999847
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          3107
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          6214,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.458187103271484,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        62.14
+      ],
+      "pcm_sha": [
+        "4c96a41dae5d8b5157c4c445c01107b60b93139604fc126e6d32d0eb6a2f2c46"
+      ],
+      "text_sha": [
+        "2308d5f8336df3eb483e5de0f582d6e0f655c4152f297eb4d2b486c82dacf55e"
+      ],
+      "text_output_width": 189,
+      "unix": 1796955598.0880249
+    },
+    {
+      "event": "measurement",
+      "batch": 1,
+      "group": 23,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        896
+      ],
+      "total_s": 24.1647187640001,
+      "preprocess_s": 0.04732769100019141,
+      "stage_s": {
+        "thinker": 1.6872529350002878,
+        "talker": 19.655342742000357,
+        "token2wav": 2.7689761619999445
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 1
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1244
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2488,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 21.543949604034424,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        24.88
+      ],
+      "pcm_sha": [
+        "4af6610e0e358f898725cf53a471756ea6f957b1d7d7ae1a509789979d765ae2"
+      ],
+      "text_sha": [
+        "15b54ffe780beea684bcda569f17266ace184d15f5ba3d9fab37efc540b635b0"
+      ],
+      "text_output_width": 96,
+      "unix": 1796955622.271096
+    },
+    {
+      "event": "measurement",
+      "batch": 4,
+      "group": 0,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        342,
+        64,
+        1097,
+        747
+      ],
+      "total_s": 109.4586960900001,
+      "preprocess_s": 0.23237509299997328,
+      "stage_s": {
+        "thinker": 3.9870475980001174,
+        "talker": 53.63739362399974,
+        "token2wav": 51.59446544000002
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 4
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1979
+        ],
+        [
+          1,
+          967
+        ],
+        [
+          1,
+          2462
+        ],
+        [
+          1,
+          1902
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          1934,
+          80
+        ],
+        [
+          1,
+          3804,
+          80
+        ],
+        [
+          1,
+          3958,
+          80
+        ],
+        [
+          1,
+          4924,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 28.399354934692383,
+      "peak_reserved_gib": 46.650390625,
+      "audio_s": [
+        39.58,
+        19.34,
+        49.24,
+        38.04
+      ],
+      "pcm_sha": [
+        "a91d18045db5e9ce5613c54ab1991b6ef632093944edf90b5b9c080d7bd70ba5",
+        "15f3bd40d28dca519cf842260f87d7e4f25b8f20c6f753b2c337e78dcb259d3c",
+        "1ee4610ab7c10caad4c1ca811ac7b5fbb220a2bb465f6ce3959485731dde728a",
+        "836abc152e7c7c5c514f9ebed8af0a39800699efff60f97bc96887a3972feebe"
+      ],
+      "text_sha": [
+        "778b5584418d1671d35bb48b4178a55aa01a83bc77f00cf90beb064b79f206ac",
+        "3d677dc38ba6d760f17be35d5015a1165f1613cff42cfeb8c5813eb4fb76fd95",
+        "c606ef9e146a1704a4cb006e78c3046989fa9053ef0b0e3305bc88fb46274b19",
+        "5e907c412873b4c1a39ffd566b2ec6589e5d7c08eb4887d35b4798c8aa864cc6"
+      ],
+      "text_output_width": 149,
+      "unix": 1796956221.4328022
+    },
+    {
+      "event": "measurement",
+      "batch": 4,
+      "group": 1,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        648,
+        240,
+        917,
+        479
+      ],
+      "total_s": 105.61871244199983,
+      "preprocess_s": 0.2612793260000217,
+      "stage_s": {
+        "thinker": 4.533946533999824,
+        "talker": 55.01139937199969,
+        "token2wav": 45.80304198399972
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 4
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1545
+        ],
+        [
+          1,
+          1892
+        ],
+        [
+          1,
+          1405
+        ],
+        [
+          1,
+          2427
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2810,
+          80
+        ],
+        [
+          1,
+          3090,
+          80
+        ],
+        [
+          1,
+          3784,
+          80
+        ],
+        [
+          1,
+          4854,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 28.034879207611084,
+      "peak_reserved_gib": 46.650390625,
+      "audio_s": [
+        30.9,
+        37.84,
+        28.1,
+        48.54
+      ],
+      "pcm_sha": [
+        "d1a157db2f428410e44d9545d38050721da4ed9a1096d4c7499516adfdff74a5",
+        "60c356a513de11dee4854694fd2c4c8d43b92e23375360e2baf5c91a7ae384c5",
+        "1811ce26f1d59b6be8ca6ac3918b163b1c497828db3ba495d256f4e3863baf87",
+        "cae72b4493900260e546a0f82b0811b2674de6ad3f4371bb42b6934f41bab231"
+      ],
+      "text_sha": [
+        "418fccf7198593283337972670bc7eaa87f9654edca4bd83893de4c75a61617c",
+        "9e01d7f4ceda2dbf5c5a74e0570038c9fab3dc0835583e21874253c49b723263",
+        "48c671c6ff77f5656c0d1b366c20dcb44dd5a33e72849e2117493e3e45916429",
+        "4efa7d5e2d4d926bedcde37bf40d16ff18af8b8fd481af06d9953267b4c8967a"
+      ],
+      "text_output_width": 167,
+      "unix": 1796956327.0959883
+    },
+    {
+      "event": "measurement",
+      "batch": 4,
+      "group": 2,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        1061,
+        1080,
+        541,
+        896
+      ],
+      "total_s": 131.50956508199988,
+      "preprocess_s": 0.25877885999989303,
+      "stage_s": {
+        "thinker": 5.385543484000209,
+        "talker": 70.38760261300013,
+        "token2wav": 55.46658904600008
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 4
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1485
+        ],
+        [
+          1,
+          1047
+        ],
+        [
+          1,
+          3170
+        ],
+        [
+          1,
+          1433
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2094,
+          80
+        ],
+        [
+          1,
+          2866,
+          80
+        ],
+        [
+          1,
+          2970,
+          80
+        ],
+        [
+          1,
+          6340,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 32.7993278503418,
+      "peak_reserved_gib": 51.4453125,
+      "audio_s": [
+        29.7,
+        20.94,
+        63.4,
+        28.66
+      ],
+      "pcm_sha": [
+        "11ca2d505f5af4b924e0302adc846bd294e18afe0cea8d4080c5ec88826aa360",
+        "df238b5fd1607b09b72355d08f48062add8d15e79190da847e8694dbf1c47eb0",
+        "cbd6f989222b74753c7c1941527e94ebfab2100442d13973f16d56d6c5a8d920",
+        "e23210dfcebffa76e2281afdc31e549fecd81f04ad20a5f973a2ed977e03ed75"
+      ],
+      "text_sha": [
+        "668554094b7f0e33add416e58a0683c8bd23bcb9aa3f96003ff887148599826c",
+        "fe82d8b1763a2fb4e3e1d78b64098ad8516666a3863253ea1e4b5a850374fcf3",
+        "b8ce2d675a5d15f97da688bb6f8991bf7baa177c15cf44b99f05f4561ca81228",
+        "6207c9b3a7d3335775050707934de5e07cee53709273e42edd5cbf34a0d4aaf3"
+      ],
+      "text_output_width": 192,
+      "unix": 1796956458.6581488
+    },
+    {
+      "event": "measurement",
+      "batch": 4,
+      "group": 3,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        342,
+        64,
+        1097,
+        747
+      ],
+      "total_s": 109.69826932199976,
+      "preprocess_s": 0.20560176399976626,
+      "stage_s": {
+        "thinker": 4.0413340219997735,
+        "talker": 53.86851806200002,
+        "token2wav": 51.5753046990003
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 4
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1979
+        ],
+        [
+          1,
+          967
+        ],
+        [
+          1,
+          2462
+        ],
+        [
+          1,
+          1902
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          1934,
+          80
+        ],
+        [
+          1,
+          3804,
+          80
+        ],
+        [
+          1,
+          3958,
+          80
+        ],
+        [
+          1,
+          4924,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 28.399354934692383,
+      "peak_reserved_gib": 51.4453125,
+      "audio_s": [
+        39.58,
+        19.34,
+        49.24,
+        38.04
+      ],
+      "pcm_sha": [
+        "a91d18045db5e9ce5613c54ab1991b6ef632093944edf90b5b9c080d7bd70ba5",
+        "15f3bd40d28dca519cf842260f87d7e4f25b8f20c6f753b2c337e78dcb259d3c",
+        "1ee4610ab7c10caad4c1ca811ac7b5fbb220a2bb465f6ce3959485731dde728a",
+        "836abc152e7c7c5c514f9ebed8af0a39800699efff60f97bc96887a3972feebe"
+      ],
+      "text_sha": [
+        "778b5584418d1671d35bb48b4178a55aa01a83bc77f00cf90beb064b79f206ac",
+        "3d677dc38ba6d760f17be35d5015a1165f1613cff42cfeb8c5813eb4fb76fd95",
+        "c606ef9e146a1704a4cb006e78c3046989fa9053ef0b0e3305bc88fb46274b19",
+        "5e907c412873b4c1a39ffd566b2ec6589e5d7c08eb4887d35b4798c8aa864cc6"
+      ],
+      "text_output_width": 149,
+      "unix": 1796956568.4125197
+    },
+    {
+      "event": "measurement",
+      "batch": 4,
+      "group": 4,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        648,
+        240,
+        917,
+        479
+      ],
+      "total_s": 105.45558872799984,
+      "preprocess_s": 0.22907366300023568,
+      "stage_s": {
+        "thinker": 4.561620945999948,
+        "talker": 54.856323126999996,
+        "token2wav": 45.7993443979999
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 4
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1545
+        ],
+        [
+          1,
+          1892
+        ],
+        [
+          1,
+          1405
+        ],
+        [
+          1,
+          2427
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2810,
+          80
+        ],
+        [
+          1,
+          3090,
+          80
+        ],
+        [
+          1,
+          3784,
+          80
+        ],
+        [
+          1,
+          4854,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 28.034879207611084,
+      "peak_reserved_gib": 51.4453125,
+      "audio_s": [
+        30.9,
+        37.84,
+        28.1,
+        48.54
+      ],
+      "pcm_sha": [
+        "d1a157db2f428410e44d9545d38050721da4ed9a1096d4c7499516adfdff74a5",
+        "60c356a513de11dee4854694fd2c4c8d43b92e23375360e2baf5c91a7ae384c5",
+        "1811ce26f1d59b6be8ca6ac3918b163b1c497828db3ba495d256f4e3863baf87",
+        "cae72b4493900260e546a0f82b0811b2674de6ad3f4371bb42b6934f41bab231"
+      ],
+      "text_sha": [
+        "418fccf7198593283337972670bc7eaa87f9654edca4bd83893de4c75a61617c",
+        "9e01d7f4ceda2dbf5c5a74e0570038c9fab3dc0835583e21874253c49b723263",
+        "48c671c6ff77f5656c0d1b366c20dcb44dd5a33e72849e2117493e3e45916429",
+        "4efa7d5e2d4d926bedcde37bf40d16ff18af8b8fd481af06d9953267b4c8967a"
+      ],
+      "text_output_width": 167,
+      "unix": 1796956673.9268794
+    },
+    {
+      "event": "measurement",
+      "batch": 4,
+      "group": 5,
+      "compact": false,
+      "warmup": false,
+      "ids": [
+        1061,
+        1080,
+        541,
+        896
+      ],
+      "total_s": 131.64358479700013,
+      "preprocess_s": 0.22810087200014095,
+      "stage_s": {
+        "thinker": 5.248830420000104,
+        "talker": 70.69632378899996,
+        "token2wav": 55.4610546670001
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 4
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1485
+        ],
+        [
+          1,
+          1047
+        ],
+        [
+          1,
+          3170
+        ],
+        [
+          1,
+          1433
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2094,
+          80
+        ],
+        [
+          1,
+          2866,
+          80
+        ],
+        [
+          1,
+          2970,
+          80
+        ],
+        [
+          1,
+          6340,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 32.7993278503418,
+      "peak_reserved_gib": 51.4453125,
+      "audio_s": [
+        29.7,
+        20.94,
+        63.4,
+        28.66
+      ],
+      "pcm_sha": [
+        "11ca2d505f5af4b924e0302adc846bd294e18afe0cea8d4080c5ec88826aa360",
+        "df238b5fd1607b09b72355d08f48062add8d15e79190da847e8694dbf1c47eb0",
+        "cbd6f989222b74753c7c1941527e94ebfab2100442d13973f16d56d6c5a8d920",
+        "e23210dfcebffa76e2281afdc31e549fecd81f04ad20a5f973a2ed977e03ed75"
+      ],
+      "text_sha": [
+        "668554094b7f0e33add416e58a0683c8bd23bcb9aa3f96003ff887148599826c",
+        "fe82d8b1763a2fb4e3e1d78b64098ad8516666a3863253ea1e4b5a850374fcf3",
+        "b8ce2d675a5d15f97da688bb6f8991bf7baa177c15cf44b99f05f4561ca81228",
+        "6207c9b3a7d3335775050707934de5e07cee53709273e42edd5cbf34a0d4aaf3"
+      ],
+      "text_output_width": 192,
+      "unix": 1796956805.6193862
+    },
+    {
+      "event": "measurement",
+      "batch": 4,
+      "group": 0,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        342,
+        64,
+        1097,
+        747
+      ],
+      "total_s": 67.80323642599978,
+      "preprocess_s": 0.19348021899986634,
+      "stage_s": {
+        "thinker": 3.7397137540001495,
+        "talker": 44.232175492999886,
+        "token2wav": 19.630209073000515
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 4
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1979
+        ],
+        [
+          1,
+          967
+        ],
+        [
+          1,
+          2462
+        ],
+        [
+          1,
+          1902
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          1934,
+          80
+        ],
+        [
+          1,
+          3804,
+          80
+        ],
+        [
+          1,
+          3958,
+          80
+        ],
+        [
+          1,
+          4924,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.6479172706604,
+      "peak_reserved_gib": 46.591796875,
+      "audio_s": [
+        39.58,
+        19.34,
+        49.24,
+        38.04
+      ],
+      "pcm_sha": [
+        "a91d18045db5e9ce5613c54ab1991b6ef632093944edf90b5b9c080d7bd70ba5",
+        "15f3bd40d28dca519cf842260f87d7e4f25b8f20c6f753b2c337e78dcb259d3c",
+        "1ee4610ab7c10caad4c1ca811ac7b5fbb220a2bb465f6ce3959485731dde728a",
+        "836abc152e7c7c5c514f9ebed8af0a39800699efff60f97bc96887a3972feebe"
+      ],
+      "text_sha": [
+        "778b5584418d1671d35bb48b4178a55aa01a83bc77f00cf90beb064b79f206ac",
+        "3d677dc38ba6d760f17be35d5015a1165f1613cff42cfeb8c5813eb4fb76fd95",
+        "c606ef9e146a1704a4cb006e78c3046989fa9053ef0b0e3305bc88fb46274b19",
+        "5e907c412873b4c1a39ffd566b2ec6589e5d7c08eb4887d35b4798c8aa864cc6"
+      ],
+      "text_output_width": 149,
+      "unix": 1796955690.1149096
+    },
+    {
+      "event": "measurement",
+      "batch": 4,
+      "group": 1,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        648,
+        240,
+        917,
+        479
+      ],
+      "total_s": 68.36371577599994,
+      "preprocess_s": 0.21729031599988957,
+      "stage_s": {
+        "thinker": 3.6413354189999154,
+        "talker": 45.131659522000064,
+        "token2wav": 19.36488259600037
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 4
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1545
+        ],
+        [
+          1,
+          1892
+        ],
+        [
+          1,
+          1405
+        ],
+        [
+          1,
+          2427
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2810,
+          80
+        ],
+        [
+          1,
+          3090,
+          80
+        ],
+        [
+          1,
+          3784,
+          80
+        ],
+        [
+          1,
+          4854,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.462257862091064,
+      "peak_reserved_gib": 46.650390625,
+      "audio_s": [
+        30.9,
+        37.84,
+        28.1,
+        48.54
+      ],
+      "pcm_sha": [
+        "d1a157db2f428410e44d9545d38050721da4ed9a1096d4c7499516adfdff74a5",
+        "60c356a513de11dee4854694fd2c4c8d43b92e23375360e2baf5c91a7ae384c5",
+        "1811ce26f1d59b6be8ca6ac3918b163b1c497828db3ba495d256f4e3863baf87",
+        "cae72b4493900260e546a0f82b0811b2674de6ad3f4371bb42b6934f41bab231"
+      ],
+      "text_sha": [
+        "418fccf7198593283337972670bc7eaa87f9654edca4bd83893de4c75a61617c",
+        "9e01d7f4ceda2dbf5c5a74e0570038c9fab3dc0835583e21874253c49b723263",
+        "48c671c6ff77f5656c0d1b366c20dcb44dd5a33e72849e2117493e3e45916429",
+        "4efa7d5e2d4d926bedcde37bf40d16ff18af8b8fd481af06d9953267b4c8967a"
+      ],
+      "text_output_width": 167,
+      "unix": 1796955758.5165513
+    },
+    {
+      "event": "measurement",
+      "batch": 4,
+      "group": 2,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        1061,
+        1080,
+        541,
+        896
+      ],
+      "total_s": 93.89587733600001,
+      "preprocess_s": 0.23248750100037796,
+      "stage_s": {
+        "thinker": 5.102302292000331,
+        "talker": 68.39181260899977,
+        "token2wav": 20.160811354999623
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 4
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1485
+        ],
+        [
+          1,
+          1047
+        ],
+        [
+          1,
+          3170
+        ],
+        [
+          1,
+          1433
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2094,
+          80
+        ],
+        [
+          1,
+          2866,
+          80
+        ],
+        [
+          1,
+          2970,
+          80
+        ],
+        [
+          1,
+          6340,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.92165517807007,
+      "peak_reserved_gib": 46.650390625,
+      "audio_s": [
+        29.7,
+        20.94,
+        63.4,
+        28.66
+      ],
+      "pcm_sha": [
+        "11ca2d505f5af4b924e0302adc846bd294e18afe0cea8d4080c5ec88826aa360",
+        "df238b5fd1607b09b72355d08f48062add8d15e79190da847e8694dbf1c47eb0",
+        "cbd6f989222b74753c7c1941527e94ebfab2100442d13973f16d56d6c5a8d920",
+        "e23210dfcebffa76e2281afdc31e549fecd81f04ad20a5f973a2ed977e03ed75"
+      ],
+      "text_sha": [
+        "668554094b7f0e33add416e58a0683c8bd23bcb9aa3f96003ff887148599826c",
+        "fe82d8b1763a2fb4e3e1d78b64098ad8516666a3863253ea1e4b5a850374fcf3",
+        "b8ce2d675a5d15f97da688bb6f8991bf7baa177c15cf44b99f05f4561ca81228",
+        "6207c9b3a7d3335775050707934de5e07cee53709273e42edd5cbf34a0d4aaf3"
+      ],
+      "text_output_width": 192,
+      "unix": 1796955852.45699
+    },
+    {
+      "event": "measurement",
+      "batch": 4,
+      "group": 3,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        342,
+        64,
+        1097,
+        747
+      ],
+      "total_s": 76.79260573300007,
+      "preprocess_s": 0.2060760350000237,
+      "stage_s": {
+        "thinker": 3.9746696950001024,
+        "talker": 52.973478355000225,
+        "token2wav": 19.63088613700029
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 4
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1979
+        ],
+        [
+          1,
+          967
+        ],
+        [
+          1,
+          2462
+        ],
+        [
+          1,
+          1902
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          1934,
+          80
+        ],
+        [
+          1,
+          3804,
+          80
+        ],
+        [
+          1,
+          3958,
+          80
+        ],
+        [
+          1,
+          4924,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.6479172706604,
+      "peak_reserved_gib": 46.650390625,
+      "audio_s": [
+        39.58,
+        19.34,
+        49.24,
+        38.04
+      ],
+      "pcm_sha": [
+        "a91d18045db5e9ce5613c54ab1991b6ef632093944edf90b5b9c080d7bd70ba5",
+        "15f3bd40d28dca519cf842260f87d7e4f25b8f20c6f753b2c337e78dcb259d3c",
+        "1ee4610ab7c10caad4c1ca811ac7b5fbb220a2bb465f6ce3959485731dde728a",
+        "836abc152e7c7c5c514f9ebed8af0a39800699efff60f97bc96887a3972feebe"
+      ],
+      "text_sha": [
+        "778b5584418d1671d35bb48b4178a55aa01a83bc77f00cf90beb064b79f206ac",
+        "3d677dc38ba6d760f17be35d5015a1165f1613cff42cfeb8c5813eb4fb76fd95",
+        "c606ef9e146a1704a4cb006e78c3046989fa9053ef0b0e3305bc88fb46274b19",
+        "5e907c412873b4c1a39ffd566b2ec6589e5d7c08eb4887d35b4798c8aa864cc6"
+      ],
+      "text_output_width": 149,
+      "unix": 1796955929.3006198
+    },
+    {
+      "event": "measurement",
+      "batch": 4,
+      "group": 4,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        648,
+        240,
+        917,
+        479
+      ],
+      "total_s": 80.43253060200004,
+      "preprocess_s": 0.25625599299974056,
+      "stage_s": {
+        "thinker": 4.755063177000011,
+        "talker": 56.049032487000204,
+        "token2wav": 19.36191765400008
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 4
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1545
+        ],
+        [
+          1,
+          1892
+        ],
+        [
+          1,
+          1405
+        ],
+        [
+          1,
+          2427
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2810,
+          80
+        ],
+        [
+          1,
+          3090,
+          80
+        ],
+        [
+          1,
+          3784,
+          80
+        ],
+        [
+          1,
+          4854,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.462257862091064,
+      "peak_reserved_gib": 46.650390625,
+      "audio_s": [
+        30.9,
+        37.84,
+        28.1,
+        48.54
+      ],
+      "pcm_sha": [
+        "d1a157db2f428410e44d9545d38050721da4ed9a1096d4c7499516adfdff74a5",
+        "60c356a513de11dee4854694fd2c4c8d43b92e23375360e2baf5c91a7ae384c5",
+        "1811ce26f1d59b6be8ca6ac3918b163b1c497828db3ba495d256f4e3863baf87",
+        "cae72b4493900260e546a0f82b0811b2674de6ad3f4371bb42b6934f41bab231"
+      ],
+      "text_sha": [
+        "418fccf7198593283337972670bc7eaa87f9654edca4bd83893de4c75a61617c",
+        "9e01d7f4ceda2dbf5c5a74e0570038c9fab3dc0835583e21874253c49b723263",
+        "48c671c6ff77f5656c0d1b366c20dcb44dd5a33e72849e2117493e3e45916429",
+        "4efa7d5e2d4d926bedcde37bf40d16ff18af8b8fd481af06d9953267b4c8967a"
+      ],
+      "text_output_width": 167,
+      "unix": 1796956009.7872648
+    },
+    {
+      "event": "measurement",
+      "batch": 4,
+      "group": 5,
+      "compact": true,
+      "warmup": false,
+      "ids": [
+        1061,
+        1080,
+        541,
+        896
+      ],
+      "total_s": 102.06613938299961,
+      "preprocess_s": 0.25121089599997504,
+      "stage_s": {
+        "thinker": 5.724208763000206,
+        "talker": 75.90642182700003,
+        "token2wav": 20.17450414799987
+      },
+      "stage_calls": {
+        "thinker": 1,
+        "talker": 1,
+        "token2wav": 4
+      },
+      "token2wav_input_shapes": [
+        [
+          1,
+          1485
+        ],
+        [
+          1,
+          1047
+        ],
+        [
+          1,
+          3170
+        ],
+        [
+          1,
+          1433
+        ]
+      ],
+      "dit_hidden_shapes": [
+        [
+          1,
+          2094,
+          80
+        ],
+        [
+          1,
+          2866,
+          80
+        ],
+        [
+          1,
+          2970,
+          80
+        ],
+        [
+          1,
+          6340,
+          80
+        ]
+      ],
+      "peak_allocated_gib": 22.92165517807007,
+      "peak_reserved_gib": 46.650390625,
+      "audio_s": [
+        29.7,
+        20.94,
+        63.4,
+        28.66
+      ],
+      "pcm_sha": [
+        "11ca2d505f5af4b924e0302adc846bd294e18afe0cea8d4080c5ec88826aa360",
+        "df238b5fd1607b09b72355d08f48062add8d15e79190da847e8694dbf1c47eb0",
+        "cbd6f989222b74753c7c1941527e94ebfab2100442d13973f16d56d6c5a8d920",
+        "e23210dfcebffa76e2281afdc31e549fecd81f04ad20a5f973a2ed977e03ed75"
+      ],
+      "text_sha": [
+        "668554094b7f0e33add416e58a0683c8bd23bcb9aa3f96003ff887148599826c",
+        "fe82d8b1763a2fb4e3e1d78b64098ad8516666a3863253ea1e4b5a850374fcf3",
+        "b8ce2d675a5d15f97da688bb6f8991bf7baa177c15cf44b99f05f4561ca81228",
+        "6207c9b3a7d3335775050707934de5e07cee53709273e42edd5cbf34a0d4aaf3"
+      ],
+      "text_output_width": 192,
+      "unix": 1796956111.9117594
+    }
+  ],
+  "manifest": [
+    {
+      "id": 1046,
+      "path": "audio-1046.wav",
+      "task": "InformationInquiry",
+      "prompt": "What is the meaning of the song \"Ostlandlied\"?"
+    },
+    {
+      "id": 342,
+      "path": "audio-342.wav",
+      "task": "OpinionExchange",
+      "prompt": "Prediction of shares market"
+    },
+    {
+      "id": 64,
+      "path": "audio-64.wav",
+      "task": "prosodical",
+      "prompt": "Please tell me the meaning of the following sentence: [W]would you mind /p [hhh]anding me that book?"
+    },
+    {
+      "id": 1097,
+      "path": "audio-1097.wav",
+      "task": "InformationInquiry",
+      "prompt": "What is the difference between derivative and a partial derivative"
+    },
+    {
+      "id": 747,
+      "path": "audio-747.wav",
+      "task": "InformationInquiry",
+      "prompt": "list the types of addresses used on networks and why they are used"
+    },
+    {
+      "id": 648,
+      "path": "audio-648.wav",
+      "task": "InformationInquiry",
+      "prompt": "In Pennsylvania do outdoor stairs need a railing on both sides to be code complaint?"
+    },
+    {
+      "id": 240,
+      "path": "audio-240.wav",
+      "task": "InformationInquiry",
+      "prompt": "Could you tell me about computer immersion cooling?"
+    },
+    {
+      "id": 917,
+      "path": "audio-917.wav",
+      "task": "RequestForSolution",
+      "prompt": "please give me some tips to avoid the negative health effects of breathing poor quality air"
+    },
+    {
+      "id": 479,
+      "path": "audio-479.wav",
+      "task": "TextCreation",
+      "prompt": "Write a post with web design tips on instagram. You can choose any theme you like."
+    },
+    {
+      "id": 1061,
+      "path": "audio-1061.wav",
+      "task": "InformationInquiry",
+      "prompt": "which car models have historically had issues where the accelerator hangs and accelerate outside of the drivers control?"
+    },
+    {
+      "id": 1080,
+      "path": "audio-1080.wav",
+      "task": "TextCreation",
+      "prompt": "create the text for an intro for star wars like the original movies had where the text went up, the intro needs to be about the return of hanyolo"
+    },
+    {
+      "id": 541,
+      "path": "audio-541.wav",
+      "task": "InformationInquiry",
+      "prompt": "What is a «Geographic thinking». Why it is necessity in 21 century?"
+    },
+    {
+      "id": 896,
+      "path": "audio-896.wav",
+      "task": "RequestForSolution",
+      "prompt": "what voice should a skeleton named cadaver in a quick paced video game have?"
+    }
+  ],
+  "provenance": {
+    "dataset_revision": "a6f11d05f06e314644722a64eeac0e4e023bbe92",
+    "old_dataset_revision": "a6f11d05f06e314644722a64eeac0e4e023bbe92",
+    "model_revision": "ae9e1690543ffd5c0221dc27f79834d0294cba00",
+    "audio_sha256": {
+      "audio-479.wav": "0f6dc181cabc02c369a38e91f090cdce05cf2e754e24b22940aa4a9499b8b370",
+      "audio-1080.wav": "02f95fda40d4242154c996e49bd6bbdc56c4921bff332c97c1567786353f6fe4",
+      "audio-1097.wav": "57bf99ed7c453e98d45beb1a5acd8783576e73f084079f7b519ff70a74648e32",
+      "audio-64.wav": "9a6aaf4779326f7d316944f986c4ca7cde759c23da33fde86ec847b6c58ad10d",
+      "audio-917.wav": "8e8b481586a0816e033c9b230b36f7eb868feafef546bea646b6d91b1b28d002",
+      "audio-240.wav": "64f8a717288ffb6687c41381184725b3f074bacab151d2b6cfcfa094b29057b5",
+      "audio-1046.wav": "8533517032fae755f44b5faf9803cee64906dce8e0764f4c09f53e022102448b",
+      "audio-896.wav": "145bed8fda9e8176a8274777436255cba9203840f4275d17bc01362806da5fa3",
+      "audio-541.wav": "bd4c1e01904246533265ba2fef3a9c69ea2e0cf03b827b9c17c3311ba25ace8e",
+      "audio-747.wav": "bdd783c06761d3e19b73f9ad72920164f555151ae026b76f85742bac611aecd4",
+      "audio-342.wav": "22dcf98105cf7ee73c4aa8471621f461ee6001ed48e46f55e95d5f68ffe9816c",
+      "audio-1061.wav": "d22cec7052b3e8ada971643b7f2361aa0da688c89cacc1f2b9eb5881725c590e",
+      "audio-648.wav": "c77503755d7c304cebb44064fabac39cd12e6b77357540166d61e84994701910"
+    }
+  }
+}
